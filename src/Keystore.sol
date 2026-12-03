@@ -117,6 +117,12 @@ contract Keystore {
     ///         address(0) is reserved as the empty-slot sentinel and is never a valid authenticator.
     address public constant K1_AUTHENTICATOR = address(1);
 
+    /// @notice Non-signing sentinel authenticator marking an actor as an execution-time policy record
+    ///         (`0x8fFF0e9e56bC594C5452C9e355284b069a00b3Cd`, outside the EIP-1352 precompile range).
+    ///         Valid to authorize in `_actors`, but always rejected in {_authenticate} so policy records can never
+    ///         satisfy {authenticateActor}, {validateSignature}, transaction auth, or config changes.
+    address public constant POLICY_AUTHENTICATOR = address(uint160(uint256(keccak256("eip8130.authenticator.policy"))));
+
     /// @notice One-way AccountState.flags bit: disables the implicit EOA self-actor path and, on chains that
     ///         enshrine EIP-8130, permanently retires legacy transaction types (Types 0–4) and EIP-7702
     ///         authorization tuples signed by the account's native secp256k1 key.
@@ -561,6 +567,7 @@ contract Keystore {
         returns (bytes32 actorId, uint8 scope, uint48 expiry)
     {
         if (authenticator == address(0)) revert InvalidAuthenticator();
+        if (authenticator == POLICY_AUTHENTICATOR) revert AuthenticationFailed();
         if (authenticator == K1_AUTHENTICATOR) {
             return _authenticateK1(account, hash, data);
         }

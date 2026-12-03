@@ -3,12 +3,14 @@ pragma solidity ^0.8.30;
 
 import {console} from "forge-std/Test.sol";
 
+import {Keystore} from "../../../src/Keystore.sol";
 import {DefaultAccount} from "../../../src/accounts/DefaultAccount.sol";
+import {Scopes} from "../../../src/libraries/Scopes.sol";
 import {SessionPolicy} from "../../../src/policies/SessionPolicy.sol";
 import {KeystoreTest} from "../../lib/KeystoreTest.sol";
 import {SessionMockERC20, SessionMockTarget} from "./SessionPolicy.t.sol";
 
-/// @notice Gas benchmarks for {SessionPolicy} driven through {DefaultAccount.executeByPolicy}.
+/// @notice Gas benchmarks for {SessionPolicy} driven through stateless {DefaultAccount.executeByPolicy} + {Keystore}.
 contract SessionPolicyGasTest is KeystoreTest {
     SessionPolicy internal policy;
     SessionMockERC20 internal token;
@@ -23,7 +25,6 @@ contract SessionPolicyGasTest is KeystoreTest {
 
     uint256 internal saltNonce;
     DefaultAccount.PolicyGrant internal lastGrant;
-    bytes internal lastAdminSig;
 
     function setUp() public override {
         super.setUp();
@@ -38,7 +39,7 @@ contract SessionPolicyGasTest is KeystoreTest {
         vm.deal(account, 100 ether);
     }
 
-    function test_gas_executeByPolicy_jitAndRepeat() public {
+    function test_gas_executeByPolicy_firstUseAndRepeat() public {
         SessionPolicy.TokenLimit[] memory limits = new SessionPolicy.TokenLimit[](1);
         limits[0] = SessionPolicy.TokenLimit({
             token: address(token), limit: 500e18, period: WEEK, recipients: new address[](0)
@@ -48,7 +49,6 @@ contract SessionPolicyGasTest is KeystoreTest {
             caller: sessionKey,
             policy: address(policy),
             validAfter: 0,
-            validBefore: 0,
             salt: bytes32(++saltNonce),
             policyData: abi.encode(
                 SessionPolicy.Config({
@@ -56,8 +56,16 @@ contract SessionPolicyGasTest is KeystoreTest {
                 })
             )
         });
-        bytes32 grantId = DefaultAccount(payable(account)).computePolicyGrantId(lastGrant);
-        lastAdminSig = _wrapLocal(_buildK1Auth(ROOT_PK, keystore.replaySafeHash(account, block.chainid, grantId)));
+        bytes32 actorId = DefaultAccount(payable(account)).computePolicyActorId(lastGrant);
+        Keystore.SignedAccountChanges memory batch = _localBatch(
+            ROOT_PK,
+            account,
+            _one(
+                _authorizeUpdate(
+                    actorId, keystore.POLICY_AUTHENTICATOR(), Scopes.POLICY, uint48(block.timestamp + 365 days)
+                )
+            )
+        );
 
         SessionPolicy.Action[] memory actions = new SessionPolicy.Action[](1);
         actions[0] = SessionPolicy.Action({
@@ -65,17 +73,18 @@ contract SessionPolicyGasTest is KeystoreTest {
         });
         bytes memory cd = abi.encode(actions);
 
-        vm.prank(sessionKey);
+        vm.startPrank(sessionKey);
         uint256 g0 = gasleft();
-        DefaultAccount(payable(account)).executeByPolicy(lastGrant, lastAdminSig, cd);
-        uint256 jitGas = g0 - gasleft();
+        keystore.applySignedAccountChanges(account, batch);
+        DefaultAccount(payable(account)).executeByPolicy(lastGrant, cd);
+        uint256 firstUseGas = g0 - gasleft();
 
-        vm.prank(sessionKey);
         g0 = gasleft();
-        DefaultAccount(payable(account)).executeByPolicy(lastGrant, "", cd);
+        DefaultAccount(payable(account)).executeByPolicy(lastGrant, cd);
         uint256 repeatGas = g0 - gasleft();
+        vm.stopPrank();
 
-        console.log("executeByPolicy (JIT first use):", jitGas);
-        console.log("executeByPolicy (repeat, no sig):", repeatGas);
+        console.log("applySignedAccountChanges + executeByPolicy (first use):", firstUseGas);
+        console.log("executeByPolicy (repeat, stateless account):", repeatGas);
     }
 }

@@ -14,8 +14,8 @@ EIP-8130 defines the **Keystore**, an onchain account configuration contract (en
 
 | Contract | Role | Description |
 |----------|------|-------------|
-| `Keystore` | System / Precompile | Minimal actor authority store (`initializeAccount`, `importAccount`, `applySignedAccountChanges`, `authenticateActor`, `validateSignature`, `getActorConfig`, `getAccountState`). No built-in factory, no lock, no epochs, no policy state |
-| `Scopes` | Library | Fail-closed `uint8` grant bitmask: `ADMIN (0x01, expiry == 0)`, `OPERATOR (0x02)`, `SPONSOR (0x04)` |
+| `Keystore` | System / Precompile | Minimal actor & policy authority store (`initializeAccount`, `importAccount`, `applySignedAccountChanges`, `authenticateActor`, `validateSignature`, `getActorConfig`, `getAccountState`). 1 slot per actor, protocol-prunable expiry, no built-in factory, no lock, no epochs |
+| `Scopes` | Library | Fail-closed `uint8` grant bitmask: `ADMIN (0x01, expiry == 0)`, `OPERATOR (0x02)`, `SPONSOR (0x04)`, `POLICY (0x08)` |
 
 ### Canonical Authenticators
 
@@ -34,7 +34,7 @@ EIP-8130 does not mandate any account bytecode or factory. This repository provi
 | Contract | Role | Description |
 |----------|------|-------------|
 | `KeystoreAccountFactory` | Suggested external factory | Deterministic CREATE2 factory deploying 45-byte EIP-1167 proxies whose constructor initializes actors via `Keystore.initializeAccount` |
-| `DefaultAccount` | Suggested reference account | Minimal ERC-7201 account with `execute` / `executeBatch`, ERC-1271 (`isValidSignature`), and account-storage JIT policy grants (`authorizePolicy`, `revokePolicy`, `executeByPolicy`) |
+| `DefaultAccount` | Suggested reference account | Stateless reference account (`0` persistent storage slots) with `execute` / `executeBatch`, ERC-1271 (`isValidSignature`), and Keystore-backed policy execution (`executeByPolicy`) |
 | `SessionPolicy` | Example policy (unaudited) | Per-token spend caps and call/selector/recipient allowlists driven through `DefaultAccount.executeByPolicy` |
 
 ## Build & Test

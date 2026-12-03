@@ -56,6 +56,31 @@ contract AuthenticateTest is KeystoreTest {
         keystore.authenticateActor(account, wrongHash, auth);
     }
 
+    function test_authenticateActor_revert_policyAuthenticatorCannotSign(
+        uint256 ownerSeed,
+        bytes32 policyActorId,
+        bytes32 hash,
+        bytes calldata extraData
+    ) public {
+        vm.assume(policyActorId != bytes32(0));
+        uint256 ownerPk = _boundK1Pk(ownerSeed);
+        (address account,) = _createK1Account(ownerPk);
+
+        address policyAuth = keystore.POLICY_AUTHENTICATOR();
+        _authorizeActorWithScope(account, ownerPk, policyActorId, policyAuth, Scopes.POLICY);
+
+        Keystore.ActorConfig memory cfg = keystore.getActorConfig(account, policyActorId);
+        assertEq(cfg.authenticator, policyAuth);
+        assertEq(cfg.scope, Scopes.POLICY);
+
+        bytes memory auth = abi.encodePacked(policyAuth, extraData);
+        vm.expectRevert(Keystore.AuthenticationFailed.selector);
+        keystore.authenticateActor(account, hash, auth);
+
+        vm.expectRevert(Keystore.AuthenticationFailed.selector);
+        keystore.validateSignature(account, hash, _wrapLocal(auth));
+    }
+
     function test_authenticateActor_revert_authenticatorMismatch_k1Unregistered(
         uint256 ownerSeed,
         uint256 strangerSeed,

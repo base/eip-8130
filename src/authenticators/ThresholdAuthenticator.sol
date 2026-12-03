@@ -45,6 +45,9 @@ contract ThresholdAuthenticator is IAuthenticator {
     /// @notice Native secp256k1 leaf authenticator sentinel (matches Keystore.K1_AUTHENTICATOR).
     address public constant K1_AUTHENTICATOR = address(1);
 
+    /// @notice Non-signing policy sentinel authenticator (matches Keystore.POLICY_AUTHENTICATOR; disallowed as leaf).
+    address public constant POLICY_AUTHENTICATOR = address(uint160(uint256(keccak256("eip8130.authenticator.policy"))));
+
     /// @notice Typehash for {Config}; first byte 0x8e (RLP string prefix).
     bytes32 public constant THRESHOLD_CONFIG_TYPEHASH = keccak256(
         "ThresholdConfig(bytes32 salt,uint64 version,uint8 threshold,ThresholdOwner[] owners)"
@@ -160,7 +163,9 @@ contract ThresholdAuthenticator is IAuthenticator {
 
         for (uint256 i; i < len; i++) {
             Owner memory o = config.owners[i];
-            if (o.authenticator == address(0)) revert InvalidOwnerAuthenticator();
+            if (o.authenticator == address(0) || o.authenticator == POLICY_AUTHENTICATOR) {
+                revert InvalidOwnerAuthenticator();
+            }
             if (o.authenticator == address(this) || o.authenticator == DELEGATE_AUTHENTICATOR) {
                 revert NestedAuthenticatorNotAllowed();
             }

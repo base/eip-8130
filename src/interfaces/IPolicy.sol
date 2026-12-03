@@ -3,11 +3,11 @@ pragma solidity ^0.8.0;
 
 import {Call} from "../accounts/DefaultAccount.sol";
 
-/// @notice A policy validates an account-storage policy grant's request and returns the calls the account executes.
+/// @notice A policy validates a Keystore-authorized policy grant's request and returns the calls the account executes.
 ///
-/// @dev Called by the account (`msg.sender`), which has already verified that `grantId` is an active, unrevoked
-///      account-owned policy grant for `(caller, address(this), policyData)`. Anyone can invoke these hooks directly,
-///      so stateful policies MUST key all state by `(msg.sender, grantId)`.
+/// @dev Called by the account (`msg.sender`), which has already verified in {Keystore} that `grantId` (`actorId`) is
+///      a live, unexpired (`POLICY_AUTHENTICATOR`, `Scopes.POLICY`) actor for `(caller, address(this), policyData)`.
+///      Anyone can invoke these hooks directly, so stateful policies MUST key all state by `(msg.sender, grantId)`.
 interface IPolicy {
     /// @notice Validates the request and returns the calls the account should execute. Revert to refuse.
     ///

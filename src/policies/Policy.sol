@@ -6,11 +6,11 @@ import {IPolicy} from "../interfaces/IPolicy.sol";
 
 /// @title Policy
 ///
-/// @notice Minimal base for {IPolicy} implementations used with account-storage policy grants.
+/// @notice Minimal base for {IPolicy} implementations used with Keystore-backed policy grants.
 ///
-/// @dev The account (`msg.sender`) verifies grant authorization, caller binding, and validity window before
-///      invoking these hooks, then executes the returned calls. Hooks are permissionless, so stateful policies
-///      MUST key all state by `(msg.sender, grantId)`.
+/// @dev The account (`msg.sender`) verifies live Keystore authorization (`POLICY_AUTHENTICATOR` + `Scopes.POLICY` +
+///      expiry), caller binding, and `validAfter` before invoking these hooks, then executes the returned calls.
+///      Hooks are permissionless, so stateful policies MUST key all state by `(msg.sender, grantId)`.
 abstract contract Policy is IPolicy {
     /// @inheritdoc IPolicy
     function onExecute(bytes32 grantId, address caller, bytes calldata policyData, bytes calldata callData)

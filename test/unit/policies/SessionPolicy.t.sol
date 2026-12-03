@@ -2,6 +2,7 @@
 pragma solidity ^0.8.30;
 
 import {DefaultAccount} from "../../../src/accounts/DefaultAccount.sol";
+import {Scopes} from "../../../src/libraries/Scopes.sol";
 import {RecurringAllowance} from "../../../src/policies/RecurringAllowance.sol";
 import {SessionPolicy} from "../../../src/policies/SessionPolicy.sol";
 import {KeystoreTest} from "../../lib/KeystoreTest.sol";
@@ -69,7 +70,6 @@ contract SessionPolicyTest is KeystoreTest {
 
     uint256 internal saltNonce;
     DefaultAccount.PolicyGrant internal lastGrant;
-    bytes internal lastAdminSig;
 
     function setUp() public override {
         super.setUp();
@@ -202,18 +202,66 @@ contract SessionPolicyTest is KeystoreTest {
             caller: address(0),
             policy: address(policy),
             validAfter: 0,
-            validBefore: 0,
             salt: bytes32(++saltNonce),
             policyData: _config(_noLimits(), _anySelectorScopes(address(target)))
         });
-        bytes32 grantId = DefaultAccount(payable(account)).computePolicyGrantId(openGrant);
-        bytes memory sig = _wrapLocal(_buildK1Auth(ROOT_PK, keystore.replaySafeHash(account, block.chainid, grantId)));
+        bytes32 actorId = DefaultAccount(payable(account)).computePolicyActorId(openGrant);
+        _authorizeActorWithScope(account, ROOT_PK, actorId, keystore.POLICY_AUTHENTICATOR(), Scopes.POLICY);
 
         vm.expectRevert(SessionPolicy.OpenGrantNotSupported.selector);
         DefaultAccount(payable(account))
-            .executeByPolicy(
-                openGrant, sig, _actions1(address(target), 0, abi.encodeCall(SessionMockTarget.setValue, (1)))
-            );
+            .executeByPolicy(openGrant, _actions1(address(target), 0, abi.encodeCall(SessionMockTarget.setValue, (1))));
+    }
+
+    /// @notice Authorizing "$10/mo for 12 months", letting it expire, and renewing for Year 2 with the same grant
+    ///         parameters reuses the exact same `actorId` and overwrites the exact same storage slots in both
+    ///         `Keystore` and `SessionPolicy` (zero new slots allocated).
+    function test_subscriptionRenewal_overwritesSameKeystoreAndSpendSlot() public {
+        SessionMockERC20 usdc = new SessionMockERC20();
+        usdc.mint(account, 1_000e6);
+        uint40 month = 30 days;
+        uint48 year1Expiry = uint48(block.timestamp + 360 days);
+
+        DefaultAccount.PolicyGrant memory subGrant = DefaultAccount.PolicyGrant({
+            caller: sessionKey,
+            policy: address(policy),
+            validAfter: 0,
+            salt: bytes32(uint256(0x50B)),
+            policyData: _config(_limitTo(address(usdc), 10e6, month, _addr1(bob)), _noScopes())
+        });
+        bytes32 actorId = DefaultAccount(payable(account)).computePolicyActorId(subGrant);
+        _authorizeActorWithExpiry(
+            account, ROOT_PK, actorId, keystore.POLICY_AUTHENTICATOR(), Scopes.POLICY, year1Expiry
+        );
+
+        bytes memory pull10 = _actions1(address(usdc), 0, abi.encodeCall(SessionMockERC20.transfer, (bob, 10e6)));
+
+        // Month 1 pull initializes the Keystore & SessionPolicy slots.
+        vm.prank(sessionKey);
+        DefaultAccount(payable(account)).executeByPolicy(subGrant, pull10);
+        assertEq(usdc.balanceOf(bob), 10e6);
+
+        // Advance past Year 1 expiry: grant is dead and rejected.
+        vm.warp(year1Expiry + 1);
+        vm.prank(sessionKey);
+        vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyGrantNotAuthorized.selector, actorId));
+        DefaultAccount(payable(account)).executeByPolicy(subGrant, pull10);
+
+        // Renew for Year 2 with the exact same `actorId`: overwrites existing Keystore & SessionPolicy slots!
+        bytes32 keystoreActorSlot = keccak256(abi.encode(account, keccak256(abi.encode(actorId, uint256(0)))));
+        assertTrue(vm.load(address(keystore), keystoreActorSlot) != bytes32(0));
+
+        uint48 year2Expiry = year1Expiry + 1 + 360 days;
+        vm.record();
+        _authorizeActorWithExpiry(
+            account, ROOT_PK, actorId, keystore.POLICY_AUTHENTICATOR(), Scopes.POLICY, year2Expiry
+        );
+        vm.prank(sessionKey);
+        DefaultAccount(payable(account)).executeByPolicy(subGrant, pull10);
+
+        (, bytes32[] memory policyWrites) = vm.accesses(address(policy));
+        assertEq(policyWrites.length, 1); // Overwrote the single existing PeriodUsage slot
+        assertEq(usdc.balanceOf(bob), 20e6);
     }
 
     function test_workedExample_fullTokenAccess_monthlyUsdc_appSelectors() public {
@@ -268,18 +316,16 @@ contract SessionPolicyTest is KeystoreTest {
             caller: sessionKey,
             policy: address(policy),
             validAfter: 0,
-            validBefore: 0,
             salt: bytes32(++saltNonce),
             policyData: policyData
         });
-        grantId = DefaultAccount(payable(account)).computePolicyGrantId(lastGrant);
-        lastAdminSig = _wrapLocal(_buildK1Auth(ROOT_PK, keystore.replaySafeHash(account, block.chainid, grantId)));
+        grantId = DefaultAccount(payable(account)).computePolicyActorId(lastGrant);
+        _authorizeActorWithScope(account, ROOT_PK, grantId, keystore.POLICY_AUTHENTICATOR(), Scopes.POLICY);
     }
 
     function _execute(address t, uint256 value, bytes memory data) internal {
         vm.prank(sessionKey);
-        DefaultAccount(payable(account)).executeByPolicy(lastGrant, lastAdminSig, _actions1(t, value, data));
-        lastAdminSig = "";
+        DefaultAccount(payable(account)).executeByPolicy(lastGrant, _actions1(t, value, data));
     }
 
     function _actions1(address t, uint256 value, bytes memory data) internal pure returns (bytes memory) {
