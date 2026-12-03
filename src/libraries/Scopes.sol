@@ -1,46 +1,40 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.36;
 
-/// @notice Canonical EIP-8130 actor scope grants.
-/// @dev Scope assignments are append-only; unknown bits are stored verbatim and grant no authority.
-///      Core grants occupy bits 0–2; the optional POLICY and NONCE grants trail them.
-///      Length decides what gets stored; POLICY decides whether the sender is gated; OPERATOR overrides POLICY.
-///      Keystore attaches policy by payload length (empty vs 52 bytes) and stores `scope` verbatim. The protocol
-///      node gates `sender_auth` on the POLICY bit; OPERATOR is the more permissive initiation grant and is not
-///      suppressed by POLICY.
+/// @notice Canonical EIP-8130 actor scope grants (fail-closed uint8 bitmask).
+///
+/// @dev `0x00` grants nothing and is rejected on write. Every non-zero bit is a pure grant; unknown reserved bits
+///      (bits 3–7) are stored verbatim and grant no authority until recognized by a consumer.
 library Scopes {
-    /// @notice Ungated initiation (`sender_auth`): may originate transactions to any `call.to`.
-    uint16 internal constant OPERATOR = 0x0001;
+    /// @notice Administrative authority: config changes (`applySignedAccountChanges`), code delegation, transaction
+    ///         origination, gas payment (self and sponsor), and ERC-1271 signing.
+    ///         Normative invariant: any actor carrying `ADMIN` MUST have `expiry == 0`.
+    uint8 internal constant ADMIN = 0x01;
 
-    /// @notice Self-pay gas: authorizes paying the account's own gas when `payer == sender`.
-    uint16 internal constant SELF_PAYER = 0x0002;
+    /// @notice Operational authority: transaction origination, gas payment (self and sponsor), and ERC-1271 signing.
+    ///         Cannot perform config changes or code delegation. May carry an expiry.
+    uint8 internal constant OPERATOR = 0x02;
 
-    /// @notice Sponsor gas: authorizes acting as `payer_auth` for a different sender (`payer != sender`).
-    uint16 internal constant SPONSOR_PAYER = 0x0004;
+    /// @notice Gas-sponsorship authority: may authorize `payer_auth` ONLY when sponsoring another sender
+    ///         (`payer != sender`). Cannot originate transactions, sign ERC-1271, or perform config changes.
+    ///         May carry an expiry.
+    uint8 internal constant SPONSOR = 0x04;
 
-    /// @notice Gated initiation (`sender_auth`): may originate transactions only to the actor's policy manager.
-    ///         Optional grant.
-    uint16 internal constant POLICY = 0x0008;
+    // 0x08..0x80 (bits 3–7) are spare, reserved for future pure grants.
 
-    /// @notice Permits a restricted actor to use sequenced `nonce_key`s for sender-context transactions.
-    ///         Optional grant.
-    uint16 internal constant NONCE = 0x0010;
+    /// @notice Whether `scope` grants administrative authority.
+    function isAdmin(uint8 scope) internal pure returns (bool) {
+        return (scope & ADMIN) != 0;
+    }
 
-    // 0x0020..0x8000 (bits 5–15) are spare, reserved for future pure grants.
+    /// @notice Whether `scope` grants operational authority (originating transactions, self-pay, sponsoring,
+    ///         and ERC-1271 signing).
+    function isOperator(uint8 scope) internal pure returns (bool) {
+        return (scope & (ADMIN | OPERATOR)) != 0;
+    }
 
-    /// @notice Whether `scope` grants operational authority — the authority to drive execution and to sign
-    ///         (ERC-1271) as the account.
-    ///
-    /// @dev Operational means the unrestricted admin (`scope == 0`) or an {OPERATOR} actor. POLICY does not
-    ///      suppress OPERATOR: the two grants do not combine, and OPERATOR is the more permissive of the two.
-    ///      A POLICY-only actor is deliberately not operational — it must route every call through its policy
-    ///      manager. This is the single shared definition consumers use to keep the execution and signing
-    ///      authorization surfaces aligned (see DefaultAccount).
-    ///
-    /// @param scope The actor scope bitmask to test.
-    ///
-    /// @return True iff `scope` carries operational authority.
-    function isOperator(uint16 scope) internal pure returns (bool) {
-        return scope == 0 || (scope & OPERATOR != 0);
+    /// @notice Whether `scope` grants third-party gas sponsorship authority (`payer != sender`).
+    function isSponsor(uint8 scope) internal pure returns (bool) {
+        return (scope & (ADMIN | OPERATOR | SPONSOR)) != 0;
     }
 }
