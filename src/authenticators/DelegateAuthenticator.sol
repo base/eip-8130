@@ -4,9 +4,16 @@ pragma solidity 0.8.36;
 import {Keystore} from "../Keystore.sol";
 import {IAuthenticator} from "../interfaces/IAuthenticator.sol";
 import {ActorId} from "../libraries/ActorId.sol";
+import {Scopes} from "../libraries/Scopes.sol";
 
 /// @notice Delegates authentication to another account's actor configuration; a single hop only.
-///         actorId = ActorId.fromAddress(delegate_address)
+///
+///         The returned actorId encodes WHICH CLASS of the delegate account's actors signed, so the registering
+///         account chooses the class it trusts simply by which actorId it authorizes:
+///           - `ActorId.fromAddress(delegate)`   — the nested signer holds {Scopes.ADMIN} on `delegate`.
+///           - {operatorActorId}`(delegate)`     — the nested signer is a non-admin {Scopes.OPERATOR} on `delegate`.
+///         An account that wants both classes to act for it registers both actorIds. {Scopes.SPONSOR}-only or
+///         unknown scopes do not authenticate.
 ///
 ///         Data layout: delegate_address (20) || nested_authenticator (20) || nested_data
 ///
@@ -15,16 +22,20 @@ contract DelegateAuthenticator is IAuthenticator {
     /// @notice The Keystore system contract used to validate the nested (delegate) signature.
     Keystore public immutable KEYSTORE;
 
+    /// @notice Class tag OR'd into the high bytes of the delegate address to form the OPERATOR-class actorId:
+    ///         `0x10 ‖ 11 zero bytes ‖ delegate`.
+    bytes32 public constant OPERATOR_CLASS_TAG = 0x1000000000000000000000000000000000000000000000000000000000000000;
+
     /// @notice The auth data is shorter than the 40-byte delegate + nested-authenticator prefix.
     error InvalidDataLength();
 
     /// @notice The nested authenticator points back to this contract; only one delegation hop is permitted.
     error RecursiveDelegation();
 
-    /// @notice The nested signer is not authorized to sign for the delegate account.
+    /// @notice The nested signer failed authentication, expired, or holds neither ADMIN nor OPERATOR on `delegate`.
     error InvalidNestedSignature();
 
-    /// @notice Deploys the authenticator bound to an Keystore instance.
+    /// @notice Deploys the authenticator bound to a Keystore instance.
     /// @param keystore Address of the Keystore system contract.
     constructor(address keystore) {
         KEYSTORE = Keystore(keystore);
@@ -32,31 +43,38 @@ contract DelegateAuthenticator is IAuthenticator {
 
     /// @notice Authenticates by delegating to another account's actor configuration; only one hop is permitted.
     ///
-    /// @dev Reverts with InvalidDataLength when `data` is shorter than 40 bytes.
-    /// @dev Reverts with RecursiveDelegation when the nested authenticator is this contract (recursive delegation
-    ///      is not permitted).
-    /// @dev Reverts with InvalidNestedSignature when the delegate account does not validate the nested signature.
-    ///
     /// @param hash The digest being authenticated.
     /// @param data delegate address (20) then the nested auth blob (nested authenticator address then its data).
     ///
-    /// @return actorId The delegate's actorId, ActorId.fromAddress(delegate), when the nested signature is valid.
+    /// @return actorId `ActorId.fromAddress(delegate)` for an ADMIN nested signer, or
+    ///         {operatorActorId}`(delegate)` for a non-admin OPERATOR nested signer.
     function authenticate(bytes32 hash, bytes calldata data) external view returns (bytes32 actorId) {
         if (data.length < 40) revert InvalidDataLength();
         address delegate = address(bytes20(data[:20]));
         bytes calldata nestedAuth = data[20:];
 
-        actorId = ActorId.fromAddress(delegate);
-
-        // Prevent recursive delegation (only 1 hop permitted)
+        // Prevent recursive delegation (only 1 hop permitted).
         address nestedAuthenticator = address(bytes20(nestedAuth[:20]));
         if (nestedAuthenticator == address(this)) revert RecursiveDelegation();
 
-        // The nested actor MUST be the admin (scope == 0x00) of the delegate account.
-        try KEYSTORE.authenticateActor(delegate, hash, nestedAuth) returns (bytes32, uint16 nestedScope) {
-            if (nestedScope != 0) revert InvalidNestedSignature();
+        uint8 nestedScope;
+        uint48 nestedExpiry;
+        try KEYSTORE.authenticateActor(delegate, hash, nestedAuth) returns (bytes32, uint8 scope, uint48 expiry) {
+            nestedScope = scope;
+            nestedExpiry = expiry;
         } catch {
             revert InvalidNestedSignature();
         }
+
+        if (nestedExpiry != 0 && block.timestamp > nestedExpiry) revert InvalidNestedSignature();
+
+        if (Scopes.isAdmin(nestedScope)) return ActorId.fromAddress(delegate);
+        if (Scopes.isOperator(nestedScope)) return operatorActorId(delegate);
+        revert InvalidNestedSignature();
+    }
+
+    /// @notice The OPERATOR-class actorId for `delegate`: {OPERATOR_CLASS_TAG} ‖ `delegate`.
+    function operatorActorId(address delegate) public pure returns (bytes32) {
+        return OPERATOR_CLASS_TAG | ActorId.fromAddress(delegate);
     }
 }

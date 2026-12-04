@@ -5,6 +5,7 @@ import {Receiver} from "solady/accounts/Receiver.sol";
 import {LibCall} from "solady/utils/LibCall.sol";
 
 import {Keystore} from "../Keystore.sol";
+import {IPolicy} from "../interfaces/IPolicy.sol";
 import {ActorId} from "../libraries/ActorId.sol";
 import {Scopes} from "../libraries/Scopes.sol";
 
@@ -18,38 +19,64 @@ struct Call {
     bytes data;
 }
 
-/// @notice Canonical model of the EIP-8130 default account: the behavior every EOA exhibits by default on an
-///         EIP-8130 chain, expressed in Solidity. It handles batched execution and ERC-1271 signature validation,
-///         and defers all authorization to the Keystore system contract.
+/// @notice Suggested stateless reference smart-account implementation for EIP-8130.
+///         NOT required by EIP-8130 — accounts may run any bytecode.
 ///
-///         Caller authorization:
-///           - address(this) is always authorized (hardcoded), covering 8130 self-call batches
-///           - a live, operational k1 actor (admin scope 0x00, or an OPERATOR actor) may drive execution directly
-///             by matching `msg.sender`, e.g. an owner EOA or a contract registered as an operational k1 actor
-///
-/// @dev Not a deployment target. This describes the default EOA behavior applied natively on an EIP-8130 chain; it
-///      is intentionally minimal and is NOT ERC-4337 compatible. An account that wants smart-account features (for
-///      example ERC-4337 on a chain without native EIP-8130 support) should delegate or deploy to a purpose-built
-///      account, not to this one. If this bytecode is deployed anyway, it MUST sit behind an upgradeable (UUPS)
-///      proxy: adopting those features later means swapping in different bytecode, which is only possible if the
-///      deployment is upgradeable.
+///         Provides:
+///           - Batched execution ({execute}, {executeBatch}) for `address(this)` and live operational k1 actors
+///           - ERC-1271 ({isValidSignature}) backed by {Keystore.validateSignature} and {Scopes.isOperator}
+///           - Zero-storage policy execution ({executeByPolicy}) backed by 1-slot {Keystore.POLICY_AUTHENTICATOR}
+///             records (`Scopes.POLICY`): authorization, protocol-prunable expiry, surgical revocation (`delete`),
+///             and slot-overwriting renewals all live in {Keystore} via `applySignedAccountChanges` / `0x03`, keeping
+///             this account completely stateless and execution calldata free of signatures
 ///
 /// @author Coinbase
 contract DefaultAccount is Receiver {
-    /// @notice The Keystore system contract that owns this account's authorization state.
+    /// @notice A policy grant whose hash (together with `msg.sender`) is registered as `actorId` in {Keystore} under
+    ///         {Keystore.POLICY_AUTHENTICATOR} with {Scopes.POLICY}. Expiry lives natively in
+    ///         `Keystore.ActorConfig.expiry` so expired grants are protocol-prunable and renewals overwrite the exact
+    ///         same slot in both {Keystore} and stateful policies.
+    struct PolicyGrant {
+        address policy; // IPolicy implementation
+        bytes32 salt; // Isolates distinct grants/budgets; kept constant across renewals to overwrite slots
+        bytes policyData; // Policy-specific configuration preimage
+    }
+
+    /// @notice The Keystore system contract holding this account's actors and policy records.
     Keystore public immutable KEYSTORE;
 
-    /// @notice ERC-1271 magic value returned for a valid signature: bytes4(keccak256("isValidSignature(bytes32,bytes)")).
+    /// @notice ERC-1271 magic value: bytes4(keccak256("isValidSignature(bytes32,bytes)")).
     bytes4 internal constant ERC1271_MAGIC_VALUE = 0x1626ba7e;
 
-    /// @notice ERC-1271 sentinel returned for an invalid signature.
+    /// @notice ERC-1271 failure sentinel.
     bytes4 internal constant ERC1271_INVALID = 0xffffffff;
 
-    /// @notice The caller is neither the account itself nor a live, operational k1 actor.
+    /// @notice Typehash for `(caller, PolicyGrant)` -> `actorId`.
+    bytes32 public constant POLICY_ACTOR_TYPEHASH =
+        keccak256("PolicyActorBinding(address caller,address policy,bytes32 salt,bytes policyData)");
+
+    /// @notice The caller lacks the required operational authority.
     error UnauthorizedCaller();
 
-    /// @notice Deploys the account implementation bound to an Keystore instance.
-    /// @param keystore Address of the Keystore system contract.
+    /// @notice The policy address in a grant was `address(0)`.
+    error InvalidPolicy();
+
+    /// @notice The policy grant is not a live (`POLICY_AUTHENTICATOR`, `Scopes.POLICY`) actor in {Keystore}
+    ///         for `(msg.sender, grant)` (never authorized, wrong caller, revoked, or expired).
+    error PolicyGrantNotAuthorized(bytes32 actorId);
+
+    /// @notice A policy returned a call targeting `address(this)` or `KEYSTORE`.
+    error PolicyCallTargetNotAllowed(address target);
+
+    /// @notice {executeByPolicy} was re-entered while a policy execution was already active.
+    error PolicyReentrancy();
+
+    /// @notice Emitted when a Keystore-authorized policy grant executes.
+    event PolicyExecuted(bytes32 indexed actorId, address indexed policy, address indexed caller);
+
+    /// @dev Transient reentrancy flag set for the duration of {executeByPolicy}.
+    bool internal transient _policyExecuting;
+
     constructor(address keystore) {
         KEYSTORE = Keystore(keystore);
     }
@@ -59,29 +86,15 @@ contract DefaultAccount is Receiver {
     // ══════════════════════════════════════════════
 
     /// @notice Executes a batch of calls from the account; reverts the entire batch if any call fails.
-    ///
-    /// @dev Reverts with UnauthorizedCaller when the caller is neither the account nor a live operational actor.
-    /// @dev Bubbles up the inner call's revert reason verbatim (a reason-less revert propagates as an empty revert).
-    ///
-    /// @param calls Ordered calls to execute, each as (target, value, data).
     function executeBatch(Call[] calldata calls) external virtual {
         if (!_isAuthorizedCaller(msg.sender)) revert UnauthorizedCaller();
         for (uint256 i; i < calls.length; i++) {
-            // Plain `call` (not LibCall.callContract) so value transfers to codeless targets (e.g. EOAs) still succeed.
             (bool success, bytes memory result) = calls[i].target.call{value: calls[i].value}(calls[i].data);
             if (!success) LibCall.bubbleUpRevert(result);
         }
     }
 
     /// @notice Executes a single call from the account.
-    ///
-    /// @dev Equivalent to a one-element {executeBatch}. Included for selector-compatibility with common existing wallet implementations.
-    /// @dev Reverts with UnauthorizedCaller when the caller is neither the account nor a live operational actor.
-    /// @dev Bubbles up the inner call's revert reason verbatim (a reason-less revert propagates as an empty revert).
-    ///
-    /// @param target Address the account calls.
-    /// @param value Wei forwarded with the call.
-    /// @param data Calldata passed to `target`.
     function execute(address target, uint256 value, bytes calldata data) external virtual {
         if (!_isAuthorizedCaller(msg.sender)) revert UnauthorizedCaller();
         (bool success, bytes memory result) = target.call{value: value}(data);
@@ -89,23 +102,60 @@ contract DefaultAccount is Receiver {
     }
 
     // ══════════════════════════════════════════════
+    //  KEYSTORE-BACKED STATELESS POLICY EXECUTION
+    // ══════════════════════════════════════════════
+
+    /// @notice Computes the 32-byte Keystore `actorId` for `(caller, grant)`.
+    function computePolicyActorId(address caller, PolicyGrant calldata grant) public pure returns (bytes32) {
+        return
+            keccak256(abi.encode(POLICY_ACTOR_TYPEHASH, caller, grant.policy, grant.salt, keccak256(grant.policyData)));
+    }
+
+    /// @notice Executes `grant` if `(msg.sender, grant)` is a live ({Keystore.POLICY_AUTHENTICATOR}, {Scopes.POLICY})
+    ///         actor in {Keystore}. On first use, `msg.sender` (session key, sub-account, or subscription service)
+    ///         supplies the account's signed `0x03` config change in `account_changes` before `calls` run; subsequent
+    ///         uses carry no `0x03`.
+    function executeByPolicy(PolicyGrant calldata grant, bytes calldata callData)
+        external
+        virtual
+        returns (bytes[] memory results)
+    {
+        if (_policyExecuting) revert PolicyReentrancy();
+        _policyExecuting = true;
+
+        if (grant.policy == address(0)) revert InvalidPolicy();
+
+        bytes32 actorId = computePolicyActorId(msg.sender, grant);
+        Keystore.ActorConfig memory config = KEYSTORE.getActorConfig(address(this), actorId);
+        if (config.authenticator != KEYSTORE.POLICY_AUTHENTICATOR() || !Scopes.isPolicy(config.scope)) {
+            revert PolicyGrantNotAuthorized(actorId);
+        }
+
+        (Call[] memory calls, bytes memory postData) =
+            IPolicy(grant.policy).onExecute(actorId, msg.sender, grant.policyData, callData);
+
+        results = new bytes[](calls.length);
+        for (uint256 i; i < calls.length; i++) {
+            address target = calls[i].target;
+            if (target == address(this) || target == address(KEYSTORE)) revert PolicyCallTargetNotAllowed(target);
+            (bool success, bytes memory result) = target.call{value: calls[i].value}(calls[i].data);
+            if (!success) LibCall.bubbleUpRevert(result);
+            results[i] = result;
+        }
+        if (postData.length != 0) IPolicy(grant.policy).onPostExecute(actorId, postData);
+
+        _policyExecuting = false;
+        emit PolicyExecuted(actorId, grant.policy, msg.sender);
+    }
+
+    // ══════════════════════════════════════════════
     //  ERC-1271
     // ══════════════════════════════════════════════
 
-    /// @notice Validates an ERC-1271 signature via Keystore; requires the verified actor to be operational (the
-    ///         unrestricted admin, scope == 0x00, or an OPERATOR actor). Never reverts.
-    ///
-    /// @dev {Keystore.validateSignature} resolves the typed envelope and reverts on any authentication failure; the
-    ///      revert is caught and reported as the ERC-1271 failure value. Operational gating lives here (not in the
-    ///      Keystore): signing is authorized for any operational actor via {Scopes.isOperator}, keeping the signing
-    ///      and execution ({_isAuthorizedCaller}) authorization surfaces aligned.
-    ///
-    /// @param hash The digest to authenticate.
-    /// @param signature Envelope in `sigType(1) || authenticator(20) || data` format.
-    ///
-    /// @return The ERC-1271 magic value (ERC1271_MAGIC_VALUE) if valid, otherwise ERC1271_INVALID.
+    /// @notice Validates an ERC-1271 signature via {Keystore.validateSignature}, requiring {Scopes.isOperator}.
+    ///         Never reverts.
     function isValidSignature(bytes32 hash, bytes calldata signature) external view virtual returns (bytes4) {
-        try KEYSTORE.validateSignature(address(this), hash, signature) returns (bytes32, uint16 scope) {
+        try KEYSTORE.validateSignature(address(this), hash, signature) returns (bytes32, uint8 scope) {
             return Scopes.isOperator(scope) ? ERC1271_MAGIC_VALUE : ERC1271_INVALID;
         } catch {
             return ERC1271_INVALID;
@@ -113,26 +163,25 @@ contract DefaultAccount is Receiver {
     }
 
     // ══════════════════════════════════════════════
-    //  VIEW
+    //  VIEWS
     // ══════════════════════════════════════════════
 
-    /// @notice Returns whether `caller` may drive execution on this account.
-    ///
-    /// @param caller Address to check.
-    ///
-    /// @return True if `caller` is the account itself or a live, operational k1 actor.
+    /// @notice Returns whether `caller` may drive {execute} / {executeBatch} on this account.
     function isAuthorizedCaller(address caller) external view returns (bool) {
         return _isAuthorizedCaller(caller);
+    }
+
+    /// @notice Returns whether `(caller, grant)` is currently a live, unexpired policy actor on this account in {Keystore}.
+    function isPolicyAuthorized(address caller, PolicyGrant calldata grant) external view returns (bool) {
+        if (grant.policy == address(0)) return false;
+        Keystore.ActorConfig memory config = KEYSTORE.getActorConfig(address(this), computePolicyActorId(caller, grant));
+        return config.authenticator == KEYSTORE.POLICY_AUTHENTICATOR() && Scopes.isPolicy(config.scope);
     }
 
     // ══════════════════════════════════════════════
     //  INTERNALS
     // ══════════════════════════════════════════════
 
-    /// @dev Authorized if `caller` is the account itself, or a live, operational k1 actor. The direct-call path is
-    ///      restricted to the k1 authenticator; the same check enforces liveness ({Keystore.getActorConfig} zeroes a
-    ///      non-live actor to authenticator address(0)). Operational authority ({Scopes.isOperator}) is the
-    ///      unrestricted admin (scope == 0x00) or an OPERATOR actor.
     function _isAuthorizedCaller(address caller) internal view virtual returns (bool) {
         if (caller == address(this)) return true;
         Keystore.ActorConfig memory config = KEYSTORE.getActorConfig(address(this), ActorId.fromAddress(caller));

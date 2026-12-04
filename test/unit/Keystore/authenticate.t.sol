@@ -5,36 +5,13 @@ import {Keystore} from "../../../src/Keystore.sol";
 import {Scopes} from "../../../src/libraries/Scopes.sol";
 import {KeystoreTest} from "../../lib/KeystoreTest.sol";
 
-/// @notice Fuzzed, branch-complete suite for the authentication paths of Keystore:
-///         authenticateActor -> _authenticate -> {_authenticateK1, IAuthenticator} -> _recoverSigner, plus the
-///         validateSignature / getActorConfig / getPolicyManager / getPolicyCommitment views that read the same
-///         actor resolution.
-///
-///         Source-order revert coverage (as declared / hit through authenticateActor):
-///           1. InvalidAuthLength      authenticateActor: auth.length < 20
-///           2. AuthenticationFailed   _authenticate: non-K1 IAuthenticator returns bytes32(0)
-///           3. AuthenticatorMismatch  _authenticate (non-K1) / _authenticateK1: stored authenticator != presented
-///           4. ActorExpired           inline self (_authenticateK1), non-self K1, and non-self non-K1 paths
-///           5. DefaultEoaRevoked      _authenticateK1: recovered == account with the revoke flag set
-///           6. InvalidSignature       _recoverSigner: bad length / high-s / non-canonical v / zero recovery
-///
-///         The authentication functions are `view` and emit no events, so there are no event assertions here;
-///         events (ActorAuthorized / ActorRevoked) belong to the applyKeyChange suite that drives the config writes.
+/// @notice Branch-complete, fuzzed test suite for {Keystore.authenticateActor}, {Keystore.validateSignature},
+///         {Keystore.getActorConfig}, and {Keystore.getAccountState}.
 contract AuthenticateTest is KeystoreTest {
-    uint16 constant SCOPE_OPERATOR = Scopes.OPERATOR;
-    uint16 constant SCOPE_POLICY = Scopes.POLICY;
-    uint16 constant SCOPE_NONCE = Scopes.NONCE;
-    uint16 constant SCOPE_SELF_PAYER = Scopes.SELF_PAYER;
-    uint16 constant SCOPE_SPONSOR_PAYER = Scopes.SPONSOR_PAYER;
+    // ══════════════════════════════════════════════
+    //  REVERTS
+    // ══════════════════════════════════════════════
 
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
-    // REVERTS (source order)
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
-
-    // ── 1. InvalidAuthLength: authenticateActor, auth.length < 20 ──
-
-    /// @notice Any auth blob shorter than the 20-byte authenticator prefix reverts before slicing the selector.
-    /// @dev Fuzzes the full [0,19] length range and byte content plus the account/hash; hits the length guard.
     function test_authenticateActor_revert_invalidAuthLength(
         address account,
         bytes32 hash,
@@ -51,11 +28,6 @@ contract AuthenticateTest is KeystoreTest {
         keystore.authenticateActor(account, hash, auth);
     }
 
-    // ── 2. AuthenticationFailed: non-K1 IAuthenticator returns bytes32(0) ──
-
-    /// @notice A well-formed P-256 blob whose signature is over a different hash resolves actorId 0 and reverts.
-    /// @dev The P256Authenticator returns bytes32(0) on a failed verify (never reverts on a well-formed sig), so
-    ///      _authenticate hits `revert AuthenticationFailed`. Reverts before any account SLOAD, so account is free.
     function test_authenticateActor_revert_authenticationFailed_p256(
         address account,
         uint256 pkSeed,
@@ -70,8 +42,6 @@ contract AuthenticateTest is KeystoreTest {
         keystore.authenticateActor(account, wrongHash, auth);
     }
 
-    /// @notice A valid WebAuthn assertion presented against a different hash also resolves actorId 0 and reverts.
-    /// @dev Same AuthenticationFailed branch through a distinct IAuthenticator (challenge != abi.encode(wrongHash)).
     function test_authenticateActor_revert_authenticationFailed_webAuthn(
         address account,
         uint256 pkSeed,
@@ -86,10 +56,31 @@ contract AuthenticateTest is KeystoreTest {
         keystore.authenticateActor(account, wrongHash, auth);
     }
 
-    // ── 3. AuthenticatorMismatch: stored actor authenticator != presented ──
+    function test_authenticateActor_revert_policyAuthenticatorCannotSign(
+        uint256 ownerSeed,
+        bytes32 policyActorId,
+        bytes32 hash,
+        bytes calldata extraData
+    ) public {
+        vm.assume(policyActorId != bytes32(0));
+        uint256 ownerPk = _boundK1Pk(ownerSeed);
+        (address account,) = _createK1Account(ownerPk);
 
-    /// @notice A K1 signature recovering to a key that is neither the account nor a registered actor mismatches.
-    /// @dev _authenticateK1: recovered != account, `_actorConfig[actorId].authenticator == 0 != K1` -> mismatch.
+        address policyAuth = keystore.POLICY_AUTHENTICATOR();
+        _authorizeActorWithScope(account, ownerPk, policyActorId, policyAuth, Scopes.POLICY);
+
+        Keystore.ActorConfig memory cfg = keystore.getActorConfig(account, policyActorId);
+        assertEq(cfg.authenticator, policyAuth);
+        assertEq(cfg.scope, Scopes.POLICY);
+
+        bytes memory auth = abi.encodePacked(policyAuth, extraData);
+        vm.expectRevert(Keystore.AuthenticationFailed.selector);
+        keystore.authenticateActor(account, hash, auth);
+
+        vm.expectRevert(Keystore.AuthenticationFailed.selector);
+        keystore.validateSignature(account, hash, _wrapLocal(auth));
+    }
+
     function test_authenticateActor_revert_authenticatorMismatch_k1Unregistered(
         uint256 ownerSeed,
         uint256 strangerSeed,
@@ -100,15 +91,12 @@ contract AuthenticateTest is KeystoreTest {
         vm.assume(vm.addr(ownerPk) != vm.addr(strangerPk));
 
         (address account,) = _createK1Account(ownerPk);
-        // A CREATE2 account can never equal a recoverable EOA, so the stranger takes the non-self K1 actor branch.
         vm.assume(vm.addr(strangerPk) != account);
 
         vm.expectRevert(Keystore.AuthenticatorMismatch.selector);
         keystore.authenticateActor(account, hash, _buildK1Auth(strangerPk, hash));
     }
 
-    /// @notice A valid P-256 signature for a key that was never authorized on the account mismatches.
-    /// @dev _authenticate (non-K1): actorId resolves, but `_actorConfig[actorId].authenticator == 0 != p256`.
     function test_authenticateActor_revert_authenticatorMismatch_p256Unregistered(
         address account,
         uint256 pkSeed,
@@ -121,9 +109,6 @@ contract AuthenticateTest is KeystoreTest {
         keystore.authenticateActor(account, hash, auth);
     }
 
-    /// @notice A key registered under the P-256 authenticator, presented via the WebAuthn authenticator, mismatches.
-    /// @dev Both authenticators derive actorId = keccak256(x‖y), so the actorId resolves but the stored authenticator
-    ///      (p256) differs from the presented one (webAuthn).
     function test_authenticateActor_revert_authenticatorMismatch_crossAuthenticator(
         uint256 ownerSeed,
         uint256 pkSeed,
@@ -133,17 +118,13 @@ contract AuthenticateTest is KeystoreTest {
         uint256 pk = _boundP256Pk(pkSeed);
 
         (address account,) = _createK1Account(ownerPk);
-        _authorizeActorWithScope(account, ownerPk, _p256ActorId(pk), address(p256Authenticator), 0x00);
+        _authorizeActorWithScope(account, ownerPk, _p256ActorId(pk), address(p256Authenticator), Scopes.ADMIN);
 
-        // Present the same key through WebAuthn: actorId matches, presented authenticator does not.
         bytes memory auth = abi.encodePacked(address(webAuthnAuthenticator), _webauthnSignData(pk, hash));
-
         vm.expectRevert(Keystore.AuthenticatorMismatch.selector);
         keystore.authenticateActor(account, hash, auth);
     }
 
-    /// @notice After a K1 actor is revoked its config is cleared, so re-presenting its signature mismatches.
-    /// @dev Revoke deletes `_actorConfig[actorId]`, leaving authenticator == 0 != K1 on the non-self K1 path.
     function test_authenticateActor_revert_authenticatorMismatch_revokedActor(
         uint256 ownerSeed,
         uint256 actorSeed,
@@ -155,118 +136,41 @@ contract AuthenticateTest is KeystoreTest {
 
         (address account,) = _createK1Account(ownerPk);
         bytes32 actorId = bytes32(uint256(uint160(vm.addr(actorPk))));
-        _authorizeActorWithScope(account, ownerPk, actorId, address(k1Authenticator), 0x00);
+        _authorizeActorWithScope(account, ownerPk, actorId, k1Authenticator, Scopes.ADMIN);
         _revokeActor(account, ownerPk, actorId);
 
         vm.expectRevert(Keystore.AuthenticatorMismatch.selector);
         keystore.authenticateActor(account, hash, _buildK1Auth(actorPk, hash));
     }
 
-    // ── 4. ActorExpired: inline self, non-self K1, and non-self non-K1 ──
-
-    /// @notice The inline self key expires: once block.timestamp passes defaultEOAExpiry the self path reverts.
-    /// @dev _authenticateK1 inline-self branch (recovered == account, flag unset) hits the expiry guard.
-    function test_authenticateActor_revert_actorExpired_inlineSelf(
-        uint256 eoaSeed,
-        uint48 expirySeed,
-        uint256 warpSeed,
-        bytes32 hash
-    ) public {
-        uint256 eoaPk = _boundK1Pk(eoaSeed);
-        address eoa = vm.addr(eoaPk);
-        bytes32 selfActorId = bytes32(uint256(uint160(eoa)));
-
-        uint48 expiry = uint48(bound(uint256(expirySeed), block.timestamp + 1, uint256(type(uint48).max) - 1));
-        // Authorize the self-actorId as a scoped-0 K1 actor carrying an expiry (re-enables the inline self).
-        _authorizeActorWithExpiry(eoa, eoaPk, selfActorId, address(k1Authenticator), expiry);
-
-        vm.warp(uint256(expiry) + bound(warpSeed, 1, 1_000_000));
-        vm.expectRevert(Keystore.ActorExpired.selector);
-        keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
-    }
-
-    /// @notice A non-self K1 session actor expires and can no longer authenticate.
-    /// @dev _authenticateK1 non-self branch (config.expiry != 0 && block.timestamp > expiry).
-    function test_authenticateActor_revert_actorExpired_nonSelfK1(
-        uint256 ownerSeed,
-        uint256 sessionSeed,
-        uint48 expirySeed,
-        uint256 warpSeed,
-        bytes32 hash
-    ) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 sessionPk = _boundK1Pk(sessionSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(sessionPk));
-
-        (address account,) = _createK1Account(ownerPk);
-        bytes32 sessionActorId = bytes32(uint256(uint160(vm.addr(sessionPk))));
-        uint48 expiry = uint48(bound(uint256(expirySeed), block.timestamp + 1, uint256(type(uint48).max) - 1));
-        _authorizeActorWithExpiry(account, ownerPk, sessionActorId, address(k1Authenticator), expiry);
-
-        vm.warp(uint256(expiry) + bound(warpSeed, 1, 1_000_000));
-        vm.expectRevert(Keystore.ActorExpired.selector);
-        keystore.authenticateActor(account, hash, _buildK1Auth(sessionPk, hash));
-    }
-
-    /// @notice A non-self P-256 actor expires and can no longer authenticate.
-    /// @dev _authenticate (non-K1) expiry guard: exercises the ActorExpired branch outside the K1 path.
-    function test_authenticateActor_revert_actorExpired_nonSelfP256(
-        uint256 ownerSeed,
-        uint256 pkSeed,
-        uint48 expirySeed,
-        uint256 warpSeed,
-        bytes32 hash
-    ) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 pk = _boundP256Pk(pkSeed);
-
-        (address account,) = _createK1Account(ownerPk);
-        uint48 expiry = uint48(bound(uint256(expirySeed), block.timestamp + 1, uint256(type(uint48).max) - 1));
-        _authorizeActorWithExpiry(account, ownerPk, _p256ActorId(pk), address(p256Authenticator), expiry);
-
-        vm.warp(uint256(expiry) + bound(warpSeed, 1, 1_000_000));
-        bytes memory auth = abi.encodePacked(address(p256Authenticator), _p256SignData(pk, hash));
-
-        vm.expectRevert(Keystore.ActorExpired.selector);
-        keystore.authenticateActor(account, hash, auth);
-    }
-
-    // ── 5. DefaultEoaRevoked: recovered == account with the revoke flag set ──
-
-    /// @notice After the self-actorId is revoked, the account's own K1 key can no longer authenticate.
-    /// @dev Revoking the self-actorId sets FLAG_REVOKE_DEFAULT_EOA; _authenticateK1 reverts on the flag check.
+    /// @notice After revoking self-actorId, FLAG_DEFAULT_EOA_REVOKED is permanently set and self K1 fails.
     function test_authenticateActor_revert_defaultEoaRevoked_afterSelfRevoke(uint256 eoaSeed, bytes32 hash) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
         bytes32 selfActorId = bytes32(uint256(uint160(eoa)));
 
-        // The implicit self (unrestricted) signs a batch revoking its own self-actorId; auth precedes the revoke.
         _revokeActor(eoa, eoaPk, selfActorId);
 
+        assertTrue((keystore.getAccountState(eoa).flags & keystore.FLAG_DEFAULT_EOA_REVOKED()) != 0);
         vm.expectRevert(Keystore.DefaultEoaRevoked.selector);
         keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
     }
 
-    /// @notice Authorizing the self-actorId to a non-K1 authenticator disables the inline K1 self (mutual exclusion).
-    /// @dev The non-K1 self path sets FLAG_REVOKE_DEFAULT_EOA, so a subsequent self K1 signature is DefaultEoaRevoked.
-    function test_authenticateActor_revert_defaultEoaRevoked_afterNonK1SelfAuthorize(uint256 eoaSeed, bytes32 hash)
-        public
-    {
+    /// @notice Re-authorizing self-actorId to a non-K1 authenticator sets FLAG_DEFAULT_EOA_REVOKED so self K1 fails.
+    function test_authenticateActor_revert_selfNonK1AuthRejectsK1(uint256 eoaSeed, bytes32 hash) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
         bytes32 selfActorId = bytes32(uint256(uint160(eoa)));
 
-        // Implicit self authorizes itself to a non-K1 authenticator (P256), flipping the mutual-exclusion flag.
-        _authorizeActorWithScope(eoa, eoaPk, selfActorId, address(p256Authenticator), 0x00);
+        _authorizeActorWithScope(eoa, eoaPk, selfActorId, address(p256Authenticator), Scopes.ADMIN);
 
+        assertTrue((keystore.getAccountState(eoa).flags & keystore.FLAG_DEFAULT_EOA_REVOKED()) != 0);
         vm.expectRevert(Keystore.DefaultEoaRevoked.selector);
         keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
     }
 
-    // ── 6. InvalidSignature: _recoverSigner (length / high-s / v / zero recovery) ──
+    // ── K1 Signature Validation ──
 
-    /// @notice A K1 auth whose signature payload is not exactly 65 bytes reverts on the length guard.
-    /// @dev _recoverSigner: `data.length != 65`; data == auth[20:], so the auth blob is K1(20) ‖ <len != 65>.
     function test_authenticateActor_revert_invalidSignature_badLength(
         address account,
         bytes32 hash,
@@ -279,15 +183,11 @@ contract AuthenticateTest is KeystoreTest {
         for (uint256 i; i < len; ++i) {
             data[i] = bytes1(uint8(uint256(keccak256(abi.encode(fillSeed, i)))));
         }
-        bytes memory auth = abi.encodePacked(k1Authenticator, data);
 
         vm.expectRevert(Keystore.InvalidSignature.selector);
-        keystore.authenticateActor(account, hash, auth);
+        keystore.authenticateActor(account, hash, abi.encodePacked(k1Authenticator, data));
     }
 
-    /// @notice The high-s (EIP-2 malleable) twin of a canonical signature is rejected.
-    /// @dev _recoverSigner: `s > SECP256K1_HALF_ORDER`. vm.sign returns low-s, so n - s is always high-s; v flipped
-    ///      to model the malleability attack that recovers the same address.
     function test_authenticateActor_revert_invalidSignature_highS(uint256 eoaSeed, bytes32 hash) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
@@ -295,112 +195,97 @@ contract AuthenticateTest is KeystoreTest {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(eoaPk, hash);
         bytes32 highS = bytes32(SECP256K1_ORDER - uint256(s));
         uint8 flippedV = v == 27 ? 28 : 27;
-        bytes memory auth = abi.encodePacked(k1Authenticator, r, highS, flippedV);
 
         vm.expectRevert(Keystore.InvalidSignature.selector);
-        keystore.authenticateActor(eoa, hash, auth);
+        keystore.authenticateActor(eoa, hash, abi.encodePacked(k1Authenticator, r, highS, flippedV));
     }
 
-    /// @notice A recovery id outside {27, 28} is rejected even with a canonical low-s signature.
-    /// @dev _recoverSigner: `v != 27 && v != 28`. Low-s keeps the high-s guard from firing first.
     function test_authenticateActor_revert_invalidSignature_badV(uint256 eoaSeed, bytes32 hash, uint8 vSeed) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
         vm.assume(vSeed != 27 && vSeed != 28);
 
         (, bytes32 r, bytes32 s) = vm.sign(eoaPk, hash);
-        bytes memory auth = abi.encodePacked(k1Authenticator, r, s, vSeed);
-
         vm.expectRevert(Keystore.InvalidSignature.selector);
-        keystore.authenticateActor(eoa, hash, auth);
+        keystore.authenticateActor(eoa, hash, abi.encodePacked(k1Authenticator, r, s, vSeed));
     }
 
-    /// @notice A signature that ecrecovers to address(0) (r == 0) is rejected as a zero recovery.
-    /// @dev _recoverSigner passes length/high-s/v guards (s low, v = 27) but r == 0 -> ecrecover == 0 ->
-    ///      _authenticateK1 reverts on `recovered == address(0)`.
     function test_authenticateActor_revert_invalidSignature_zeroRecovery(address account, bytes32 hash, uint256 sSeed)
         public
     {
-        uint256 s = bound(sSeed, 1, (SECP256K1_ORDER - 1) / 2); // canonical low-s so only the r == 0 guard bites
+        uint256 s = bound(sSeed, 1, (SECP256K1_ORDER - 1) / 2);
         bytes memory auth = abi.encodePacked(k1Authenticator, bytes32(0), bytes32(s), uint8(27));
 
         vm.expectRevert(Keystore.InvalidSignature.selector);
         keystore.authenticateActor(account, hash, auth);
     }
 
-    // ── Unknown authenticator: a selector with no deployed code cannot resolve an actor ──
-
-    /// @notice A non-K1 authenticator address with no deployed code reverts (empty returndata fails the decode).
-    /// @dev Exercises the external-call branch of _authenticate against a codeless authenticator.
     function test_authenticateActor_revert_unknownAuthenticatorNoCode(
         address account,
         address authenticator,
         bytes32 hash,
         bytes calldata data
     ) public {
-        vm.assume(uint160(authenticator) > uint160(k1Authenticator)); // not the K1 branch, not address(0)
+        vm.assume(uint160(authenticator) > uint160(k1Authenticator));
         vm.assume(authenticator.code.length == 0);
-        bytes memory auth = abi.encodePacked(authenticator, data);
 
         vm.expectRevert();
-        keystore.authenticateActor(account, hash, auth);
+        keystore.authenticateActor(account, hash, abi.encodePacked(authenticator, data));
     }
 
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
-    // HAPPY / BRANCH
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
+    // ══════════════════════════════════════════════
+    //  HAPPY PATHS & TIMESTAMP-FREE EXPIRY RETURN
+    // ══════════════════════════════════════════════
 
-    /// @notice A never-created EOA authenticates via the implicit self key as a full owner (all-zero inline config).
-    /// @dev _authenticateK1 inline-self branch: recovered == account, flag unset, expiry 0 -> scope 0.
+    /// @notice A fresh EOA authenticates via implicit self as ADMIN with expiry 0.
     function test_authenticateActor_success_implicitEoaSelf(uint256 eoaSeed, bytes32 hash) public view {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
 
-        (, uint16 scope) = keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
-
-        assertEq(scope, uint16(0x00));
+        (bytes32 actorId, uint8 scope, uint48 expiry) = keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
+        assertEq(actorId, bytes32(uint256(uint160(eoa))));
+        assertEq(scope, Scopes.ADMIN);
+        assertEq(expiry, 0);
     }
 
-    /// @notice A registered non-self K1 owner (scope 0) authenticates on a created account.
-    /// @dev _authenticateK1 non-self branch: config.authenticator == K1, expiry 0 -> returns the stored scope.
-    function test_authenticateActor_success_registeredK1Actor(uint256 ownerSeed, uint256 actorSeed, bytes32 hash)
-        public
-    {
+    /// @notice authenticateActor does NOT read block.timestamp: even after expiry, it returns the stored expiry so
+    ///         EIP-8141 VERIFY frames / callers enforce expiry externally. validateSignature & getActorConfig DO enforce expiry.
+    function test_authenticateActor_returnsExpiryWithoutCheckingTimestamp(
+        uint256 ownerSeed,
+        uint256 opSeed,
+        uint48 expirySeed,
+        bytes32 hash
+    ) public {
         uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 actorPk = _boundK1Pk(actorSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(actorPk));
+        uint256 opPk = _boundK1Pk(opSeed);
+        vm.assume(vm.addr(ownerPk) != vm.addr(opPk));
 
         (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(actorPk) != account);
-        _authorizeActorWithScope(
-            account, ownerPk, bytes32(uint256(uint160(vm.addr(actorPk)))), address(k1Authenticator), 0x00
-        );
+        bytes32 opId = bytes32(uint256(uint160(vm.addr(opPk))));
+        uint48 expiry = uint48(bound(uint256(expirySeed), block.timestamp + 1, uint256(type(uint48).max) - 10));
 
-        (, uint16 scope) = keystore.authenticateActor(account, hash, _buildK1Auth(actorPk, hash));
-        assertEq(scope, uint8(0x00));
+        _authorizeActorWithExpiry(account, ownerPk, opId, k1Authenticator, Scopes.OPERATOR, expiry);
+
+        // Warp past expiry.
+        vm.warp(uint256(expiry) + 1);
+
+        // authenticateActor STILL returns (opId, OPERATOR, expiry) without reverting!
+        (bytes32 outId, uint8 outScope, uint48 outExpiry) =
+            keystore.authenticateActor(account, hash, _buildK1Auth(opPk, hash));
+        assertEq(outId, opId);
+        assertEq(outScope, Scopes.OPERATOR);
+        assertEq(outExpiry, expiry);
+
+        // getActorConfig is liveness-gated and returns all-zero once expired.
+        assertEq(keystore.getActorConfig(account, opId).authenticator, address(0));
+
+        // validateSignature enforces expiry and reverts ActorExpired.
+        bytes memory env = _wrapLocal(_buildK1Auth(opPk, keystore.replaySafeHash(account, block.chainid, hash)));
+        vm.expectRevert(Keystore.ActorExpired.selector);
+        keystore.validateSignature(account, hash, env);
     }
 
-    /// @notice A registered P-256 actor authenticates via the non-K1 authenticator path.
-    /// @dev _authenticate (non-K1) success: IAuthenticator resolves actorId, config.authenticator == p256. The
-    ///      Empty policyData is accepted regardless of scope bits.
-    function test_authenticateActor_success_p256Actor(uint256 ownerSeed, uint256 pkSeed, uint8 scopeSeed, bytes32 hash)
-        public
-    {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 pk = _boundP256Pk(pkSeed);
-        uint16 scope = uint16(bound(uint256(scopeSeed), 0, 255)) & ~SCOPE_POLICY;
-
-        (address account,) = _createK1Account(ownerPk);
-        _authorizeActorWithScope(account, ownerPk, _p256ActorId(pk), address(p256Authenticator), scope);
-
-        bytes memory auth = abi.encodePacked(address(p256Authenticator), _p256SignData(pk, hash));
-        (, uint16 outScope) = keystore.authenticateActor(account, hash, auth);
-        assertEq(outScope, scope);
-    }
-
-    /// @notice A registered WebAuthn actor authenticates via the non-K1 authenticator path.
-    /// @dev Same non-K1 success branch through the WebAuthn authenticator; actorId = keccak256(x‖y).
-    function test_authenticateActor_success_webAuthnActor(
+    function test_authenticateActor_success_p256AndWebAuthn(
         uint256 ownerSeed,
         uint256 pkSeed,
         uint8 scopeSeed,
@@ -408,180 +293,52 @@ contract AuthenticateTest is KeystoreTest {
     ) public {
         uint256 ownerPk = _boundK1Pk(ownerSeed);
         uint256 pk = _boundP256Pk(pkSeed);
-        uint16 scope = uint16(bound(uint256(scopeSeed), 0, 255)) & ~SCOPE_POLICY;
+        uint8 scope = uint8(bound(uint256(scopeSeed), 1, 255));
 
         (address account,) = _createK1Account(ownerPk);
-        _authorizeActorWithScope(account, ownerPk, _p256ActorId(pk), address(webAuthnAuthenticator), scope);
+        bytes32 pid = _p256ActorId(pk);
 
-        bytes memory auth = abi.encodePacked(address(webAuthnAuthenticator), _webauthnSignData(pk, hash));
-        (, uint16 outScope) = keystore.authenticateActor(account, hash, auth);
+        // P-256
+        _authorizeActorWithScope(account, ownerPk, pid, address(p256Authenticator), scope);
+        (bytes32 outId, uint8 outScope, uint48 outExpiry) = keystore.authenticateActor(
+            account, hash, abi.encodePacked(address(p256Authenticator), _p256SignData(pk, hash))
+        );
+        assertEq(outId, pid);
         assertEq(outScope, scope);
-    }
+        assertEq(outExpiry, 0);
 
-    /// @notice A scoped K1 actor authenticates and surfaces exactly its stored scope.
-    /// @dev Fuzzes the scope space (minus SCOPE_POLICY, which requires policyData) to prove passthrough of the
-    ///      scope byte (no SIGNER special-casing).
-    function test_authenticateActor_success_scopedActorReturnsScope(
-        uint256 ownerSeed,
-        uint256 actorSeed,
-        uint8 scopeSeed,
-        bytes32 hash
-    ) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 actorPk = _boundK1Pk(actorSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(actorPk));
-        uint16 scope = uint16(bound(uint256(scopeSeed), 1, 255)) & ~SCOPE_POLICY;
-
-        (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(actorPk) != account);
-        _authorizeActorWithScope(
-            account, ownerPk, bytes32(uint256(uint160(vm.addr(actorPk)))), address(k1Authenticator), scope
+        // Re-assign same actorId to WebAuthn
+        _authorizeActorWithScope(account, ownerPk, pid, address(webAuthnAuthenticator), scope);
+        (outId, outScope, outExpiry) = keystore.authenticateActor(
+            account, hash, abi.encodePacked(address(webAuthnAuthenticator), _webauthnSignData(pk, hash))
         );
-
-        (, uint16 outScope) = keystore.authenticateActor(account, hash, _buildK1Auth(actorPk, hash));
+        assertEq(outId, pid);
         assertEq(outScope, scope);
+        assertEq(outExpiry, 0);
     }
 
-    /// @notice An explicitly registered unrestricted (scope 0) non-self K1 actor authenticates as a full owner.
-    /// @dev Distinguishes the explicit scope-0 upsert from the implicit-self path; both resolve to scope 0.
-    function test_authenticateActor_success_unrestrictedScope(uint256 ownerSeed, uint256 actorSeed, bytes32 hash)
-        public
-    {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 actorPk = _boundK1Pk(actorSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(actorPk));
-
-        (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(actorPk) != account);
-        _authorizeActorWithScope(
-            account, ownerPk, bytes32(uint256(uint160(vm.addr(actorPk)))), address(k1Authenticator), 0x00
-        );
-
-        (, uint16 scope) = keystore.authenticateActor(account, hash, _buildK1Auth(actorPk, hash));
-        assertEq(scope, uint8(0x00));
-    }
-
-    /// @notice A zero-expiry actor never expires, even far in the future.
-    /// @dev expiry == 0 short-circuits the expiry guard on the non-self K1 path regardless of warp.
-    function test_authenticateActor_success_zeroExpiryNeverExpires(
-        uint256 ownerSeed,
-        uint256 sessionSeed,
-        uint256 warpSeed,
-        bytes32 hash
-    ) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 sessionPk = _boundK1Pk(sessionSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(sessionPk));
-
-        (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(sessionPk) != account);
-        _authorizeActorWithExpiry(
-            account, ownerPk, bytes32(uint256(uint160(vm.addr(sessionPk)))), address(k1Authenticator), 0
-        );
-
-        vm.warp(block.timestamp + bound(warpSeed, 1, 3650 days));
-        (, uint16 scope) = keystore.authenticateActor(account, hash, _buildK1Auth(sessionPk, hash));
-        assertEq(scope, uint8(0x00));
-    }
-
-    /// @notice An actor at exactly its expiry timestamp is still valid (guard is strict `>`).
-    /// @dev Warps to block.timestamp == expiry on the non-self K1 path and expects success.
-    function test_authenticateActor_success_atExpiryBoundary(
-        uint256 ownerSeed,
-        uint256 sessionSeed,
+    /// @notice Downgrading an EOA's self-actorId moves it into `_actors`, permanently sets FLAG_DEFAULT_EOA_REVOKED,
+    ///         and returns the downgraded scope & expiry.
+    function test_authenticateActor_success_selfDowngradeSetsPermanentFlag(
+        uint256 eoaSeed,
         uint48 expirySeed,
         bytes32 hash
     ) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 sessionPk = _boundK1Pk(sessionSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(sessionPk));
-
-        (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(sessionPk) != account);
-        uint48 expiry = uint48(bound(uint256(expirySeed), block.timestamp + 1, uint256(type(uint48).max)));
-        _authorizeActorWithExpiry(
-            account, ownerPk, bytes32(uint256(uint160(vm.addr(sessionPk)))), address(k1Authenticator), expiry
-        );
-
-        vm.warp(expiry);
-        (, uint16 scope) = keystore.authenticateActor(account, hash, _buildK1Auth(sessionPk, hash));
-        assertEq(scope, uint8(0x00));
-    }
-
-    /// @notice A policy-gated actor surfaces its scope; the policy target is resolved separately via getPolicyManager.
-    /// @dev authenticateActor returns (actorId, scope) only; the manager is an execution-time read (getPolicyManager).
-    function test_authenticateActor_success_gatedActorReturnsScope(
-        uint256 ownerSeed,
-        uint256 sessionSeed,
-        uint8 scopeSeed,
-        address manager,
-        bytes32 commitment,
-        bytes32 hash
-    ) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 sessionPk = _boundK1Pk(sessionSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(sessionPk));
-        vm.assume(manager != address(0));
-        vm.assume(commitment != bytes32(0));
-        // A policy-bearing actor's scope carries SCOPE_POLICY; other bits are arbitrary.
-        uint16 scope = uint16(scopeSeed) | SCOPE_POLICY;
-
-        (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(sessionPk) != account);
-        bytes32 sessionActorId = bytes32(uint256(uint160(vm.addr(sessionPk))));
-        _authorizeGatedActor(account, ownerPk, sessionActorId, scope, manager, commitment);
-
-        (, uint16 outScope) = keystore.authenticateActor(account, hash, _buildK1Auth(sessionPk, hash));
-
-        assertEq(outScope, scope);
-        assertEq(keystore.getPolicyManager(account, sessionActorId), manager);
-    }
-
-    /// @notice An ungated actor authenticates and returns only its scope (no policy manager slot written).
-    /// @dev getPolicyManager is address(0) for an ungated actor.
-    function test_authenticateActor_success_ungatedActorReturnsScope(uint256 eoaSeed, bytes32 hash) public view {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
+        bytes32 selfId = bytes32(uint256(uint160(eoa)));
+        uint48 expiry = uint48(bound(uint256(expirySeed), block.timestamp + 1, uint256(type(uint48).max) - 1));
 
-        (, uint16 scope) = keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
+        _authorizeActorWithExpiry(eoa, eoaPk, selfId, k1Authenticator, Scopes.OPERATOR, expiry);
 
-        assertEq(scope, uint16(0x00));
-        assertEq(keystore.getPolicyManager(eoa, bytes32(uint256(uint160(eoa)))), address(0));
+        assertTrue((keystore.getAccountState(eoa).flags & keystore.FLAG_DEFAULT_EOA_REVOKED()) != 0);
+        (bytes32 outId, uint8 outScope, uint48 outExpiry) =
+            keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
+        assertEq(outId, selfId);
+        assertEq(outScope, Scopes.OPERATOR);
+        assertEq(outExpiry, expiry);
     }
 
-    /// @notice Scoping the account's own key downgrades it: the inline self returns the reduced scope, never owner.
-    /// @dev There is a single K1 path, so the config alone decides the scope — no implicit full-owner escape.
-    function test_authenticateActor_success_selfScopedDowngrade(uint256 eoaSeed, uint8 scopeSeed, bytes32 hash) public {
-        uint256 eoaPk = _boundK1Pk(eoaSeed);
-        address eoa = vm.addr(eoaPk);
-        bytes32 selfActorId = bytes32(uint256(uint160(eoa)));
-        uint16 scope = uint16(bound(uint256(scopeSeed), 1, 255)) & ~SCOPE_POLICY;
-        vm.assume(scope != 0);
-
-        _authorizeActorWithScope(eoa, eoaPk, selfActorId, address(k1Authenticator), scope);
-
-        (, uint16 outScope) = keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
-        assertEq(outScope, scope);
-    }
-
-    /// @notice A second explicit K1 owner (non-self actorId) registered on an EOA authenticates independently.
-    /// @dev Non-self K1 branch on an EIP-7702-style EOA that still has its implicit self live.
-    function test_authenticateActor_success_explicitNonSelfEoaActor(uint256 eoaSeed, uint256 bobSeed, bytes32 hash)
-        public
-    {
-        uint256 eoaPk = _boundK1Pk(eoaSeed);
-        uint256 bobPk = _boundK1Pk(bobSeed);
-        address eoa = vm.addr(eoaPk);
-        vm.assume(vm.addr(bobPk) != eoa);
-
-        _implicitAuthorizeActor(eoa, eoaPk, bytes32(uint256(uint160(vm.addr(bobPk)))), address(k1Authenticator));
-
-        (, uint16 scope) = keystore.authenticateActor(eoa, hash, _buildK1Auth(bobPk, hash));
-        assertEq(scope, uint8(0x00));
-    }
-
-    /// @notice The same owner key authenticates on two distinct accounts derived from different salts.
-    /// @dev Confirms actor resolution is keyed per-account; a valid owner sig is not cross-account fungible by luck.
     function test_authenticateActor_success_crossAccount(uint256 ownerSeed, bytes32 saltA, bytes32 saltB, bytes32 hash)
         public
     {
@@ -590,363 +347,89 @@ contract AuthenticateTest is KeystoreTest {
 
         (address accountA,) = _createK1AccountWithSalt(ownerPk, saltA);
         (address accountB,) = _createK1AccountWithSalt(ownerPk, saltB);
-        vm.assume(accountA != accountB);
 
         bytes memory auth = _buildK1Auth(ownerPk, hash);
-        (, uint16 scopeA) = keystore.authenticateActor(accountA, hash, auth);
-        (, uint16 scopeB) = keystore.authenticateActor(accountB, hash, auth);
-        assertEq(scopeA, uint16(0x00));
-        assertEq(scopeB, uint16(0x00));
+        (, uint8 scopeA,) = keystore.authenticateActor(accountA, hash, auth);
+        (, uint8 scopeB,) = keystore.authenticateActor(accountB, hash, auth);
+        assertEq(scopeA, Scopes.ADMIN);
+        assertEq(scopeB, Scopes.ADMIN);
     }
 
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
-    // actorId — surfaced as the first return of authenticateActor
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
-    //
-    // Off-8130 consumers (e.g. an ERC-4337 account) need the resolved actorId to drive getPolicyCommitment without
-    // re-invoking the authenticator — parity with the tx-context precompile on an 8130 chain.
+    // ══════════════════════════════════════════════
+    //  validateSignature
+    // ══════════════════════════════════════════════
 
-    /// @notice The inline-self k1 path returns actorId == bytes32(uint256(uint160(account))).
-    function test_authenticateActor_success_returnsActorId_inlineSelf(uint256 eoaSeed, bytes32 hash) public view {
-        uint256 eoaPk = _boundK1Pk(eoaSeed);
-        address eoa = vm.addr(eoaPk);
-
-        (bytes32 actorId,) = keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
-        assertEq(actorId, bytes32(uint256(uint160(eoa))));
-    }
-
-    /// @notice A non-self k1 actor returns actorId == bytes32(uint256(uint160(signer))).
-    function test_authenticateActor_success_returnsActorId_nonSelfK1(uint256 ownerSeed, uint256 actorSeed, bytes32 hash)
-        public
-    {
+    function test_validateSignature_success_localAndMultichain(uint256 ownerSeed, bytes32 hash) public {
         uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 actorPk = _boundK1Pk(actorSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(actorPk));
+        (address account, bytes32 ownerId) = _createK1Account(ownerPk);
 
-        (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(actorPk) != account);
-        bytes32 expectedActorId = bytes32(uint256(uint160(vm.addr(actorPk))));
-        _authorizeActorWithScope(account, ownerPk, expectedActorId, address(k1Authenticator), 0x00);
+        bytes memory localAuth =
+            _wrapLocal(_buildK1Auth(ownerPk, keystore.replaySafeHash(account, block.chainid, hash)));
+        (bytes32 id1, uint8 s1) = keystore.validateSignature(account, hash, localAuth);
+        assertEq(id1, ownerId);
+        assertEq(s1, Scopes.ADMIN);
 
-        (bytes32 actorId,) = keystore.authenticateActor(account, hash, _buildK1Auth(actorPk, hash));
-        assertEq(actorId, expectedActorId);
+        bytes memory mcAuth = _wrapMultichain(_buildK1Auth(ownerPk, keystore.replaySafeHash(account, 0, hash)));
+        (bytes32 id2, uint8 s2) = keystore.validateSignature(account, hash, mcAuth);
+        assertEq(id2, ownerId);
+        assertEq(s2, Scopes.ADMIN);
     }
 
-    /// @notice A non-k1 (P-256) actor returns the actorId resolved by its authenticator.
-    function test_authenticateActor_success_returnsActorId_nonK1(uint256 ownerSeed, uint256 pkSeed, bytes32 hash)
-        public
-    {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 pk = _boundP256Pk(pkSeed);
-
-        (address account,) = _createK1Account(ownerPk);
-        bytes32 expectedActorId = _p256ActorId(pk);
-        _authorizeActorWithScope(account, ownerPk, expectedActorId, address(p256Authenticator), 0x00);
-
-        bytes memory auth = abi.encodePacked(address(p256Authenticator), _p256SignData(pk, hash));
-        (bytes32 actorId,) = keystore.authenticateActor(account, hash, auth);
-        assertEq(actorId, expectedActorId);
-    }
-
-    /// @notice A non-k1 WebAuthn actor returns the actorId resolved by its authenticator (second non-k1 path).
-    function test_authenticateActor_success_returnsActorId_webAuthn(uint256 ownerSeed, uint256 pkSeed, bytes32 hash)
-        public
-    {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 pk = _boundP256Pk(pkSeed);
-
-        (address account,) = _createK1Account(ownerPk);
-        bytes32 expectedActorId = _p256ActorId(pk);
-        _authorizeActorWithScope(account, ownerPk, expectedActorId, address(webAuthnAuthenticator), 0x00);
-
-        bytes memory auth = abi.encodePacked(address(webAuthnAuthenticator), _webauthnSignData(pk, hash));
-        (bytes32 actorId,) = keystore.authenticateActor(account, hash, auth);
-        assertEq(actorId, expectedActorId);
-    }
-
-    /// @notice actorId is returned unchanged alongside a non-zero (fuzzed) scope — identity is independent of scope.
-    function test_authenticateActor_success_returnsActorId_scopedActor(
+    function test_validateSignature_success_atExactExpiryBoundary(
         uint256 ownerSeed,
-        uint256 actorSeed,
-        uint8 scopeSeed,
+        uint256 opSeed,
+        uint48 expirySeed,
         bytes32 hash
     ) public {
         uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 actorPk = _boundK1Pk(actorSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(actorPk));
-        uint16 scope = uint16(bound(uint256(scopeSeed), 1, 255)) & ~SCOPE_POLICY;
+        uint256 opPk = _boundK1Pk(opSeed);
+        vm.assume(vm.addr(ownerPk) != vm.addr(opPk));
 
         (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(actorPk) != account);
-        bytes32 expectedActorId = bytes32(uint256(uint160(vm.addr(actorPk))));
-        _authorizeActorWithScope(account, ownerPk, expectedActorId, address(k1Authenticator), scope);
+        bytes32 opId = bytes32(uint256(uint160(vm.addr(opPk))));
+        uint48 expiry = uint48(bound(uint256(expirySeed), block.timestamp + 1, uint256(type(uint48).max)));
 
-        (bytes32 actorId, uint16 outScope) = keystore.authenticateActor(account, hash, _buildK1Auth(actorPk, hash));
-        assertEq(actorId, expectedActorId);
-        assertEq(outScope, scope);
+        _authorizeActorWithExpiry(account, ownerPk, opId, k1Authenticator, Scopes.OPERATOR, expiry);
+        vm.warp(expiry);
+
+        bytes memory auth = _wrapLocal(_buildK1Auth(opPk, keystore.replaySafeHash(account, block.chainid, hash)));
+        (bytes32 outId, uint8 outScope) = keystore.validateSignature(account, hash, auth);
+        assertEq(outId, opId);
+        assertEq(outScope, Scopes.OPERATOR);
     }
 
-    /// @notice A scoped (downgraded) inline self still returns actorId == bytes32(uint256(uint160(account))).
-    function test_authenticateActor_success_returnsActorId_scopedInlineSelf(
-        uint256 eoaSeed,
-        uint8 scopeSeed,
-        bytes32 hash
-    ) public {
-        uint256 eoaPk = _boundK1Pk(eoaSeed);
-        address eoa = vm.addr(eoaPk);
-        bytes32 selfActorId = bytes32(uint256(uint160(eoa)));
-        uint16 scope = uint16(bound(uint256(scopeSeed), 1, 255)) & ~SCOPE_POLICY;
-
-        _authorizeActorWithScope(eoa, eoaPk, selfActorId, address(k1Authenticator), scope);
-
-        (bytes32 actorId, uint16 outScope) = keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
-        assertEq(actorId, selfActorId);
-        assertEq(outScope, scope);
-    }
-
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
-    // validateSignature (typed envelope, scope-agnostic)
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
-
-    /// @notice validateSignature resolves a chain-local envelope to the actor's identity and raw scope, applying no
-    ///         operational gating (that is the caller's job — see DefaultAccount / Scopes.isOperator).
-    /// @dev Fuzzes the (POLICY-cleared) scope space and asserts the returned scope equals the authorized scope
-    ///      verbatim, proving the Keystore does not interpret scope for signing.
-    function test_validateSignature_success_localReturnsActorAndScope(
-        uint256 ownerSeed,
-        uint256 actorSeed,
-        uint8 scopeSeed,
-        bytes32 hash
-    ) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 actorPk = _boundK1Pk(actorSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(actorPk));
-        uint16 scope = uint16(bound(uint256(scopeSeed), 0, 255)) & ~SCOPE_POLICY;
-
-        (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(actorPk) != account);
-        bytes32 actorId = bytes32(uint256(uint160(vm.addr(actorPk))));
-        _authorizeActorWithScope(account, ownerPk, actorId, address(k1Authenticator), scope);
-
-        bytes memory auth = _wrapLocal(_buildK1Auth(actorPk, keystore.replaySafeHash(account, block.chainid, hash)));
-        (bytes32 outActorId, uint16 outScope) = keystore.validateSignature(account, hash, auth);
-        assertEq(outActorId, actorId);
-        assertEq(outScope, scope);
-    }
-
-    /// @notice validateSignature returns a policy-gated actor's scope verbatim (POLICY bit set) and does not revert:
-    ///         operational gating for ERC-1271 lives in the account, not the Keystore.
-    function test_validateSignature_success_policyActorReturnsScope(
-        uint256 ownerSeed,
-        uint256 sessionSeed,
-        address manager,
-        bytes32 commitment,
-        bytes32 hash
-    ) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 sessionPk = _boundK1Pk(sessionSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(sessionPk));
-        vm.assume(manager != address(0));
-        vm.assume(commitment != bytes32(0));
-
-        (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(sessionPk) != account);
-        bytes32 sessionActorId = bytes32(uint256(uint160(vm.addr(sessionPk))));
-        _authorizeGatedActor(account, ownerPk, sessionActorId, SCOPE_OPERATOR | SCOPE_POLICY, manager, commitment);
-
-        bytes memory auth = _wrapLocal(_buildK1Auth(sessionPk, keystore.replaySafeHash(account, block.chainid, hash)));
-        (bytes32 outActorId, uint16 outScope) = keystore.validateSignature(account, hash, auth);
-        assertEq(outActorId, sessionActorId);
-        assertEq(outScope, SCOPE_OPERATOR | SCOPE_POLICY);
-    }
-
-    /// @notice A multichain envelope (SignatureType.Multichain) validates against the chainId = 0 digest.
-    /// @dev The owner signs replaySafeHash(account, 0, hash); validateSignature resolves the same all-chains digest.
-    function test_validateSignature_success_multichainEnvelope(uint256 ownerSeed, bytes32 hash) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        (address account,) = _createK1Account(ownerPk);
-
-        bytes memory auth = _wrapMultichain(_buildK1Auth(ownerPk, keystore.replaySafeHash(account, 0, hash)));
-        (bytes32 outActorId, uint16 outScope) = keystore.validateSignature(account, hash, auth);
-        assertEq(outActorId, bytes32(uint256(uint160(vm.addr(ownerPk)))));
-        assertEq(outScope, 0);
-    }
-
-    /// @notice An empty envelope reverts EmptySignatureEnvelope (no leading type byte).
     function test_validateSignature_revert_emptyEnvelope(address account, bytes32 hash) public {
         vm.expectRevert(Keystore.EmptySignatureEnvelope.selector);
         keystore.validateSignature(account, hash, "");
     }
 
-    /// @notice An unrecognized leading type byte reverts UnknownSignatureType.
-    /// @dev 0x01 = Local, 0x02 = Multichain; 0x00 (Invalid) and any value >= 3 are rejected before authentication.
     function test_validateSignature_revert_unknownType(address account, uint8 sigTypeSeed, bytes32 hash) public {
-        // 0x00 (Invalid) is the reserved "unset" value and is rejected.
         vm.expectRevert(abi.encodeWithSelector(Keystore.UnknownSignatureType.selector, uint8(0)));
         keystore.validateSignature(account, hash, abi.encodePacked(uint8(0)));
 
-        // Any value past the last defined type (>= 3) is rejected before the enum cast.
         uint8 sigType = uint8(bound(uint256(sigTypeSeed), 3, 255));
         vm.expectRevert(abi.encodeWithSelector(Keystore.UnknownSignatureType.selector, sigType));
         keystore.validateSignature(account, hash, abi.encodePacked(sigType));
     }
 
-    /// @notice validateSignature reverts when the envelope resolves to no authorized actor (unregistered signer).
-    /// @dev authenticateActor reverts (AuthenticatorMismatch/DefaultEoaRevoked); validateSignature propagates it.
-    function test_validateSignature_revert_onUnauthenticated(uint256 ownerSeed, uint256 strangerSeed, bytes32 hash)
-        public
-    {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 strangerPk = _boundK1Pk(strangerSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(strangerPk));
+    // ══════════════════════════════════════════════
+    //  getActorConfig / liveness views
+    // ══════════════════════════════════════════════
 
-        (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(strangerPk) != account);
-
-        bytes memory auth = _wrapLocal(_buildK1Auth(strangerPk, keystore.replaySafeHash(account, block.chainid, hash)));
-        vm.expectRevert();
-        keystore.validateSignature(account, hash, auth);
-    }
-
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
-    // getPolicyManager / getPolicyCommitment / getActorConfig / isActor (actor-resolution views)
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
-
-    /// @notice The policy accessors resolve a gated actor's manager and signed commitment.
-    /// @dev Return (manager, commitment) from the policy keyspace when scope & SCOPE_POLICY is set.
-    function test_getPolicy_success_gatedActor(
-        uint256 ownerSeed,
-        uint256 sessionSeed,
-        uint8 scopeSeed,
-        address manager,
-        bytes32 commitment
-    ) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 sessionPk = _boundK1Pk(sessionSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(sessionPk));
-        vm.assume(manager != address(0));
-        vm.assume(commitment != bytes32(0));
-        uint16 scope = uint16(scopeSeed) | SCOPE_POLICY;
-
-        (address account,) = _createK1Account(ownerPk);
-        bytes32 sessionActorId = bytes32(uint256(uint160(vm.addr(sessionPk))));
-        _authorizeGatedActor(account, ownerPk, sessionActorId, scope, manager, commitment);
-
-        assertEq(keystore.getPolicyManager(account, sessionActorId), manager);
-        assertEq(keystore.getPolicyCommitment(account, sessionActorId), commitment);
-    }
-
-    /// @notice The policy accessors return the zero policy for an ungated actor.
-    /// @dev No policy slots written for scope & SCOPE_POLICY == 0 -> (address(0), bytes32(0)).
-    function test_getPolicy_success_ungatedActor(uint256 ownerSeed, uint256 actorSeed) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 actorPk = _boundK1Pk(actorSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(actorPk));
-
-        (address account,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(actorPk) != account);
-        bytes32 actorId = bytes32(uint256(uint160(vm.addr(actorPk))));
-        _authorizeActorWithScope(account, ownerPk, actorId, address(k1Authenticator), 0x00);
-
-        assertEq(keystore.getPolicyManager(account, actorId), address(0));
-        assertEq(keystore.getPolicyCommitment(account, actorId), bytes32(0));
-    }
-
-    /// @notice getActorConfig returns a registered actor's authenticator and scope verbatim.
-    /// @dev The initial owner is stored with the K1 authenticator and scope 0.
-    function test_getActorConfig_success_returnsAuthenticatorAndScope(uint256 ownerSeed) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        (address account, bytes32 actorId) = _createK1Account(ownerPk);
-
-        Keystore.ActorConfig memory cfg = keystore.getActorConfig(account, actorId);
-        assertEq(cfg.authenticator, address(k1Authenticator));
-        assertEq(cfg.scope, uint8(0x00));
-    }
-
-    /// @notice getActorConfig returns the empty config for an unknown actor.
-    /// @dev No _actorConfig entry and not the (live) self-actorId -> all-zero config.
-    function test_getActorConfig_success_returnsZeroForUnknownActor(uint256 ownerSeed, bytes32 unknownActorId) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        (address account, bytes32 actorId) = _createK1Account(ownerPk);
-        vm.assume(unknownActorId != actorId);
-        vm.assume(unknownActorId != bytes32(uint256(uint160(account))));
-
-        Keystore.ActorConfig memory cfg = keystore.getActorConfig(account, unknownActorId);
-        assertEq(cfg.authenticator, address(0));
-        assertEq(cfg.scope, uint8(0x00));
-    }
-
-    /// @notice isActor reports the implicit self-actorId of a never-created EOA as live.
-    /// @dev No _actorConfig entry, actorId == self, flag unset -> true.
-    function test_isActor_success_implicitEoaTrue(uint256 eoaSeed) public view {
-        address eoa = vm.addr(_boundK1Pk(eoaSeed));
-        assertTrue(_isActor(eoa, bytes32(uint256(uint160(eoa)))));
-    }
-
-    /// @notice isActor reports a non-self actorId on a never-created EOA as not live.
-    /// @dev A random actorId != bytes32(uint256(uint160(eoa))) has no inline home and no _actorConfig entry -> false.
-    function test_isActor_success_nonSelfActorIdNotImplicit(uint256 eoaSeed, bytes32 randomActorId) public view {
-        address eoa = vm.addr(_boundK1Pk(eoaSeed));
-        vm.assume(randomActorId != bytes32(uint256(uint160(eoa))));
-        assertFalse(_isActor(eoa, randomActorId));
-    }
-
-    /// @notice isActor reports the self-actorId as not live after the self key has been revoked.
-    /// @dev Revoking the self-actorId sets the revoke flag, so the inline self no longer counts as an actor.
-    function test_isActor_success_falseAfterSelfRevoke(uint256 eoaSeed) public {
+    function test_getActorConfig_implicitEoaAndAfterRevoke(uint256 eoaSeed, bytes32 randomActorId) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
-        bytes32 selfActorId = bytes32(uint256(uint160(eoa)));
+        bytes32 selfId = bytes32(uint256(uint160(eoa)));
+        vm.assume(randomActorId != selfId);
 
-        _revokeActor(eoa, eoaPk, selfActorId);
+        Keystore.ActorConfig memory selfCfg = keystore.getActorConfig(eoa, selfId);
+        assertEq(selfCfg.authenticator, k1Authenticator);
+        assertEq(selfCfg.scope, Scopes.ADMIN);
+        assertEq(selfCfg.expiry, 0);
 
-        assertFalse(_isActor(eoa, selfActorId));
-    }
+        assertFalse(_isActor(eoa, randomActorId));
 
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
-    // HELPERS
-    // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
-
-    // _authorizeActorWithScope, _implicitAuthorizeActor, and _revokeActor are provided by the KeystoreTest harness
-    // (re-implemented on applySignedAccountChanges). Only the expiry-specific and policy-specific helpers below are
-    // local.
-
-    /// @dev Authorize `newActorId` under `authenticator` with the given `expiry` (scope 0, no policy), signed by `pk`.
-    ///      A zero expiry (the old "no expiry") is translated to the unbounded sentinel.
-    function _authorizeActorWithExpiry(
-        address account,
-        uint256 pk,
-        bytes32 newActorId,
-        address authenticator,
-        uint48 expiry
-    ) internal {
-        uint48 grant = expiry == 0 ? UNBOUNDED : expiry;
-        _applyLocal(pk, account, _one(_authorizeChange(newActorId, authenticator, 0x00, grant, "")));
-    }
-
-    /// @dev Authorize a K1 policy-gated actor: manager[20] || commitment[32] policy data, signed by the owner `pk`.
-    ///      `scope` must carry SCOPE_POLICY. Granted UNBOUNDED.
-    function _authorizeGatedActor(
-        address account,
-        uint256 ownerPk,
-        bytes32 newActorId,
-        uint16 scope,
-        address policyManager,
-        bytes32 commitment
-    ) internal {
-        _applyLocal(
-            ownerPk,
-            account,
-            _one(
-                _authorizeChange(
-                    newActorId, address(k1Authenticator), scope, UNBOUNDED, abi.encodePacked(policyManager, commitment)
-                )
-            )
-        );
-    }
-
-    /// @dev Authorize `actorId` at `scope` (UNBOUNDED, no policy), signed by `pk`.
-    function _authorizeAtScope(address account, uint256 pk, bytes32 actorId, uint16 scope) internal {
-        _applyLocal(pk, account, _one(_authorizeChange(actorId, address(k1Authenticator), scope, UNBOUNDED, "")));
+        _revokeActor(eoa, eoaPk, selfId);
+        assertFalse(_isActor(eoa, selfId));
     }
 }
