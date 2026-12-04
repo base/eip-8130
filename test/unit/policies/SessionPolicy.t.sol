@@ -195,22 +195,16 @@ contract SessionPolicyTest is KeystoreTest {
         _execute(bob, 1 ether, "");
     }
 
-    // ── Open grant rejection & worked example ──
+    // ── Caller binding & worked example ──
 
-    function test_openGrantRejected() public {
-        DefaultAccount.PolicyGrant memory openGrant = DefaultAccount.PolicyGrant({
-            caller: address(0),
-            policy: address(policy),
-            validAfter: 0,
-            salt: bytes32(++saltNonce),
-            policyData: _config(_noLimits(), _anySelectorScopes(address(target)))
-        });
-        bytes32 actorId = DefaultAccount(payable(account)).computePolicyActorId(openGrant);
-        _authorizeActorWithScope(account, ROOT_PK, actorId, keystore.POLICY_AUTHENTICATOR(), Scopes.POLICY);
+    function test_wrongCallerRejected() public {
+        _prepareGrant(_config(_noLimits(), _anySelectorScopes(address(target))));
+        bytes32 wrongCallerActorId = DefaultAccount(payable(account)).computePolicyActorId(address(0xBAD), lastGrant);
 
-        vm.expectRevert(SessionPolicy.OpenGrantNotSupported.selector);
+        vm.prank(address(0xBAD));
+        vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyGrantNotAuthorized.selector, wrongCallerActorId));
         DefaultAccount(payable(account))
-            .executeByPolicy(openGrant, _actions1(address(target), 0, abi.encodeCall(SessionMockTarget.setValue, (1))));
+            .executeByPolicy(lastGrant, _actions1(address(target), 0, abi.encodeCall(SessionMockTarget.setValue, (1))));
     }
 
     /// @notice Authorizing "$10/mo for 12 months", letting it expire, and renewing for Year 2 with the same grant
@@ -223,13 +217,11 @@ contract SessionPolicyTest is KeystoreTest {
         uint48 year1Expiry = uint48(block.timestamp + 360 days);
 
         DefaultAccount.PolicyGrant memory subGrant = DefaultAccount.PolicyGrant({
-            caller: sessionKey,
             policy: address(policy),
-            validAfter: 0,
             salt: bytes32(uint256(0x50B)),
             policyData: _config(_limitTo(address(usdc), 10e6, month, _addr1(bob)), _noScopes())
         });
-        bytes32 actorId = DefaultAccount(payable(account)).computePolicyActorId(subGrant);
+        bytes32 actorId = DefaultAccount(payable(account)).computePolicyActorId(sessionKey, subGrant);
         _authorizeActorWithExpiry(
             account, ROOT_PK, actorId, keystore.POLICY_AUTHENTICATOR(), Scopes.POLICY, year1Expiry
         );
@@ -312,14 +304,9 @@ contract SessionPolicyTest is KeystoreTest {
     // ── Helpers ──
 
     function _prepareGrant(bytes memory policyData) internal returns (bytes32 grantId) {
-        lastGrant = DefaultAccount.PolicyGrant({
-            caller: sessionKey,
-            policy: address(policy),
-            validAfter: 0,
-            salt: bytes32(++saltNonce),
-            policyData: policyData
-        });
-        grantId = DefaultAccount(payable(account)).computePolicyActorId(lastGrant);
+        lastGrant =
+            DefaultAccount.PolicyGrant({policy: address(policy), salt: bytes32(++saltNonce), policyData: policyData});
+        grantId = DefaultAccount(payable(account)).computePolicyActorId(sessionKey, lastGrant);
         _authorizeActorWithScope(account, ROOT_PK, grantId, keystore.POLICY_AUTHENTICATOR(), Scopes.POLICY);
     }
 

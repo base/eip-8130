@@ -46,9 +46,7 @@ contract SessionPolicyGasTest is KeystoreTest {
         });
 
         lastGrant = DefaultAccount.PolicyGrant({
-            caller: sessionKey,
             policy: address(policy),
-            validAfter: 0,
             salt: bytes32(++saltNonce),
             policyData: abi.encode(
                 SessionPolicy.Config({
@@ -56,7 +54,7 @@ contract SessionPolicyGasTest is KeystoreTest {
                 })
             )
         });
-        bytes32 actorId = DefaultAccount(payable(account)).computePolicyActorId(lastGrant);
+        bytes32 actorId = DefaultAccount(payable(account)).computePolicyActorId(sessionKey, lastGrant);
         Keystore.SignedAccountChanges memory batch = _localBatch(
             ROOT_PK,
             account,

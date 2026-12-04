@@ -70,7 +70,6 @@ contract SessionPolicy is Policy {
     error DuplicateTokenLimit(address token);
     error DuplicateCallScope(address target);
     error DuplicateSelector(address target, bytes4 selector);
-    error OpenGrantNotSupported();
     error WrongChain(uint256 chainId);
 
     function isTargetAllowed(Config calldata config, address target)
@@ -192,14 +191,11 @@ contract SessionPolicy is Policy {
         );
     }
 
-    function _onExecute(
-        address account,
-        bytes32 grantId,
-        address caller,
-        bytes calldata policyData,
-        bytes calldata callData
-    ) internal override returns (Call[] memory calls, bytes memory postData) {
-        if (caller == address(0)) revert OpenGrantNotSupported();
+    function _onExecute(address account, bytes32 grantId, address, bytes calldata policyData, bytes calldata callData)
+        internal
+        override
+        returns (Call[] memory calls, bytes memory postData)
+    {
         Config memory config = abi.decode(policyData, (Config));
         _validateConfig(account, config);
         Action[] memory actions = abi.decode(callData, (Action[]));

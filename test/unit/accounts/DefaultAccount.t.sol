@@ -95,10 +95,11 @@ contract DefaultAccountTest is KeystoreTest {
     function _authorizePolicyGrant(
         address account,
         uint256 adminPk,
+        address caller,
         DefaultAccount.PolicyGrant memory grant,
         uint48 expiry
     ) internal returns (bytes32 actorId) {
-        actorId = DefaultAccount(payable(account)).computePolicyActorId(grant);
+        actorId = DefaultAccount(payable(account)).computePolicyActorId(caller, grant);
         _authorizeActorWithExpiry(account, adminPk, actorId, keystore.POLICY_AUTHENTICATOR(), Scopes.POLICY, expiry);
     }
 
@@ -239,16 +240,9 @@ contract DefaultAccountTest is KeystoreTest {
         DefaultAccount acc = DefaultAccount(payable(account));
         address sessionCaller = address(0x5E55);
 
-        DefaultAccount.PolicyGrant memory grant = DefaultAccount.PolicyGrant({
-            caller: sessionCaller,
-            policy: address(mockPolicy),
-            validAfter: uint48(block.timestamp),
-            salt: bytes32(uint256(1)),
-            policyData: ""
-        });
-        bytes32 actorId = acc.computePolicyActorId(grant);
-        uint8 firstByte = uint8(acc.POLICY_ACTOR_TYPEHASH()[0]);
-        assertTrue(firstByte >= 0x80 && firstByte <= 0xbf);
+        DefaultAccount.PolicyGrant memory grant =
+            DefaultAccount.PolicyGrant({policy: address(mockPolicy), salt: bytes32(uint256(1)), policyData: ""});
+        bytes32 actorId = acc.computePolicyActorId(sessionCaller, grant);
 
         // Unauthorized before Keystore batch lands.
         bytes memory cd = abi.encode(address(target), uint256(0), abi.encodeCall(MockTarget.setValue, (11)), true);
@@ -269,7 +263,7 @@ contract DefaultAccountTest is KeystoreTest {
         vm.record();
         vm.prank(sessionCaller);
         keystore.applySignedAccountChanges(account, batch);
-        assertTrue(acc.isPolicyAuthorized(grant));
+        assertTrue(acc.isPolicyAuthorized(sessionCaller, grant));
 
         // Execute with zero signatures in calldata and zero account storage writes!
         vm.prank(sessionCaller);
@@ -293,18 +287,16 @@ contract DefaultAccountTest is KeystoreTest {
         DefaultAccount acc = DefaultAccount(payable(account));
         address caller = address(0x5E55);
 
-        DefaultAccount.PolicyGrant memory g1 = DefaultAccount.PolicyGrant({
-            caller: caller, policy: address(mockPolicy), validAfter: 0, salt: bytes32(uint256(1)), policyData: ""
-        });
-        DefaultAccount.PolicyGrant memory g2 = DefaultAccount.PolicyGrant({
-            caller: caller, policy: address(mockPolicy), validAfter: 0, salt: bytes32(uint256(2)), policyData: ""
-        });
-        bytes32 id1 = _authorizePolicyGrant(account, ACTOR_PK, g1, 0);
-        _authorizePolicyGrant(account, ACTOR_PK, g2, 0);
+        DefaultAccount.PolicyGrant memory g1 =
+            DefaultAccount.PolicyGrant({policy: address(mockPolicy), salt: bytes32(uint256(1)), policyData: ""});
+        DefaultAccount.PolicyGrant memory g2 =
+            DefaultAccount.PolicyGrant({policy: address(mockPolicy), salt: bytes32(uint256(2)), policyData: ""});
+        bytes32 id1 = _authorizePolicyGrant(account, ACTOR_PK, caller, g1, 0);
+        _authorizePolicyGrant(account, ACTOR_PK, caller, g2, 0);
 
         // Revoke g1 in Keystore (`delete _actors[id1][account]`).
         _revokeActor(account, ACTOR_PK, id1);
-        assertFalse(acc.isPolicyAuthorized(g1));
+        assertFalse(acc.isPolicyAuthorized(caller, g1));
         assertEq(
             vm.load(address(keystore), keccak256(abi.encode(account, keccak256(abi.encode(id1, uint256(0)))))),
             bytes32(0)
@@ -327,63 +319,46 @@ contract DefaultAccountTest is KeystoreTest {
         DefaultAccount acc = DefaultAccount(payable(account));
         address caller = address(0x5E55);
 
-        DefaultAccount.PolicyGrant memory g = DefaultAccount.PolicyGrant({
-            caller: caller, policy: address(mockPolicy), validAfter: 0, salt: bytes32(uint256(9)), policyData: ""
-        });
-        bytes32 actorId = acc.computePolicyActorId(g);
+        DefaultAccount.PolicyGrant memory g =
+            DefaultAccount.PolicyGrant({policy: address(mockPolicy), salt: bytes32(uint256(9)), policyData: ""});
+        bytes32 actorId = acc.computePolicyActorId(caller, g);
         bytes memory cd = abi.encode(address(target), uint256(0), abi.encodeCall(MockTarget.setValue, (1)), false);
 
         // Wrong authenticator (K1 instead of POLICY_AUTHENTICATOR).
         _authorizeActorWithScope(account, ACTOR_PK, actorId, k1Authenticator, Scopes.POLICY);
-        assertFalse(acc.isPolicyAuthorized(g));
+        assertFalse(acc.isPolicyAuthorized(caller, g));
         vm.prank(caller);
         vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyGrantNotAuthorized.selector, actorId));
         acc.executeByPolicy(g, cd);
 
         // Correct POLICY_AUTHENTICATOR, wrong scope (SPONSOR instead of POLICY).
         _authorizeActorWithScope(account, ACTOR_PK, actorId, keystore.POLICY_AUTHENTICATOR(), Scopes.SPONSOR);
-        assertFalse(acc.isPolicyAuthorized(g));
+        assertFalse(acc.isPolicyAuthorized(caller, g));
         vm.prank(caller);
         vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyGrantNotAuthorized.selector, actorId));
         acc.executeByPolicy(g, cd);
     }
 
-    /// @notice Caller binding, validAfter, Keystore expiry, target protection (self & KEYSTORE), and reentrancy guard.
+    /// @notice `msg.sender` caller binding, Keystore expiry, target protection (self & KEYSTORE), and reentrancy guard.
     function test_policyGrant_securityGuards() public {
         (address account,) = _createK1Account(ACTOR_PK);
         DefaultAccount acc = DefaultAccount(payable(account));
         address allowedCaller = address(0xC0DE);
 
-        DefaultAccount.PolicyGrant memory g = DefaultAccount.PolicyGrant({
-            caller: allowedCaller,
-            policy: address(mockPolicy),
-            validAfter: uint48(block.timestamp + 100),
-            salt: bytes32(uint256(3)),
-            policyData: ""
-        });
-        bytes32 actorId = _authorizePolicyGrant(account, ACTOR_PK, g, uint48(block.timestamp + 200));
+        DefaultAccount.PolicyGrant memory g =
+            DefaultAccount.PolicyGrant({policy: address(mockPolicy), salt: bytes32(uint256(3)), policyData: ""});
+        bytes32 actorId = _authorizePolicyGrant(account, ACTOR_PK, allowedCaller, g, uint48(block.timestamp + 200));
 
         bytes memory cd = abi.encode(address(target), uint256(0), abi.encodeCall(MockTarget.setValue, (1)), false);
 
-        // Wrong caller.
+        // Wrong caller (`msg.sender != allowedCaller` hashes to an unauthorized actorId).
+        bytes32 badCallerActorId = acc.computePolicyActorId(address(0xBAD), g);
+        assertFalse(acc.isPolicyAuthorized(address(0xBAD), g));
         vm.prank(address(0xBAD));
-        vm.expectRevert(abi.encodeWithSelector(DefaultAccount.UnauthorizedPolicyCaller.selector, address(0xBAD)));
-        acc.executeByPolicy(g, cd);
-
-        // Before validAfter.
-        vm.prank(allowedCaller);
-        vm.expectRevert(DefaultAccount.PolicyGrantNotActive.selector);
-        acc.executeByPolicy(g, cd);
-
-        // After Keystore expiry (`getActorConfig` zeroes expired actors).
-        vm.warp(block.timestamp + 201);
-        assertFalse(acc.isPolicyAuthorized(g));
-        vm.prank(allowedCaller);
-        vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyGrantNotAuthorized.selector, actorId));
+        vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyGrantNotAuthorized.selector, badCallerActorId));
         acc.executeByPolicy(g, cd);
 
         // Inside window: targeting address(this) or KEYSTORE is forbidden.
-        vm.warp(block.timestamp - 50);
         bytes memory selfCall = abi.encode(account, uint256(0), "", false);
         vm.prank(allowedCaller);
         vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyCallTargetNotAllowed.selector, account));
@@ -394,17 +369,25 @@ contract DefaultAccountTest is KeystoreTest {
         vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyCallTargetNotAllowed.selector, address(keystore)));
         acc.executeByPolicy(g, ksCall);
 
-        // Reentrancy guard.
+        // After Keystore expiry (`getActorConfig` zeroes expired actors).
+        vm.warp(block.timestamp + 201);
+        assertFalse(acc.isPolicyAuthorized(allowedCaller, g));
+        vm.prank(allowedCaller);
+        vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyGrantNotAuthorized.selector, actorId));
+        acc.executeByPolicy(g, cd);
+
+        // Reentrancy guard (even when the re-entering contract itself holds a live grant).
         ReentrantPolicyTarget reent = new ReentrantPolicyTarget();
-        DefaultAccount.PolicyGrant memory openGrant = DefaultAccount.PolicyGrant({
-            caller: address(0), policy: address(mockPolicy), validAfter: 0, salt: bytes32(uint256(4)), policyData: ""
-        });
-        _authorizePolicyGrant(account, ACTOR_PK, openGrant, 0);
+        DefaultAccount.PolicyGrant memory reentGrant =
+            DefaultAccount.PolicyGrant({policy: address(mockPolicy), salt: bytes32(uint256(4)), policyData: ""});
+        _authorizePolicyGrant(account, ACTOR_PK, allowedCaller, reentGrant, 0);
+        _authorizePolicyGrant(account, ACTOR_PK, address(reent), reentGrant, 0);
         bytes memory reentCd =
             abi.encode(address(reent), uint256(0), abi.encodeCall(ReentrantPolicyTarget.trigger, ()), false);
-        reent.arm(acc, openGrant, reentCd);
+        reent.arm(acc, reentGrant, reentCd);
 
+        vm.prank(allowedCaller);
         vm.expectRevert(DefaultAccount.PolicyReentrancy.selector);
-        acc.executeByPolicy(openGrant, reentCd);
+        acc.executeByPolicy(reentGrant, reentCd);
     }
 }

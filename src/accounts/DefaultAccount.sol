@@ -32,13 +32,12 @@ struct Call {
 ///
 /// @author Coinbase
 contract DefaultAccount is Receiver {
-    /// @notice A policy grant whose hash is registered as `actorId` in {Keystore} under {Keystore.POLICY_AUTHENTICATOR}
-    ///         with {Scopes.POLICY}. Expiry lives natively in `Keystore.ActorConfig.expiry` so expired grants are
-    ///         protocol-prunable and renewals overwrite the exact same slot in both {Keystore} and stateful policies.
+    /// @notice A policy grant whose hash (together with `msg.sender`) is registered as `actorId` in {Keystore} under
+    ///         {Keystore.POLICY_AUTHENTICATOR} with {Scopes.POLICY}. Expiry lives natively in
+    ///         `Keystore.ActorConfig.expiry` so expired grants are protocol-prunable and renewals overwrite the exact
+    ///         same slot in both {Keystore} and stateful policies.
     struct PolicyGrant {
-        address caller; // Required msg.sender, or address(0) for an open grant
         address policy; // IPolicy implementation
-        uint48 validAfter; // Inclusive Unix seconds; 0 = no lower bound
         bytes32 salt; // Isolates distinct grants/budgets; kept constant across renewals to overwrite slots
         bytes policyData; // Policy-specific configuration preimage
     }
@@ -52,9 +51,9 @@ contract DefaultAccount is Receiver {
     /// @notice ERC-1271 failure sentinel.
     bytes4 internal constant ERC1271_INVALID = 0xffffffff;
 
-    /// @notice Typehash for {PolicyGrant} -> `actorId`; first byte 0xbf (RLP string prefix).
+    /// @notice Typehash for `(caller, PolicyGrant)` -> `actorId`.
     bytes32 public constant POLICY_ACTOR_TYPEHASH =
-        keccak256("PolicyActorBinding(address caller,address policy,uint48 validAfter,bytes32 salt,bytes policyData)");
+        keccak256("PolicyActorBinding(address caller,address policy,bytes32 salt,bytes policyData)");
 
     /// @notice The caller lacks the required operational authority.
     error UnauthorizedCaller();
@@ -63,14 +62,8 @@ contract DefaultAccount is Receiver {
     error InvalidPolicy();
 
     /// @notice The policy grant is not a live (`POLICY_AUTHENTICATOR`, `Scopes.POLICY`) actor in {Keystore}
-    ///         (never authorized, revoked, or expired).
+    ///         for `(msg.sender, grant)` (never authorized, wrong caller, revoked, or expired).
     error PolicyGrantNotAuthorized(bytes32 actorId);
-
-    /// @notice `msg.sender` does not match the grant's bound `caller`.
-    error UnauthorizedPolicyCaller(address caller);
-
-    /// @notice `block.timestamp < grant.validAfter`.
-    error PolicyGrantNotActive();
 
     /// @notice A policy returned a call targeting `address(this)` or `KEYSTORE`.
     error PolicyCallTargetNotAllowed(address target);
@@ -112,23 +105,16 @@ contract DefaultAccount is Receiver {
     //  KEYSTORE-BACKED STATELESS POLICY EXECUTION
     // ══════════════════════════════════════════════
 
-    /// @notice Computes the 32-byte Keystore `actorId` for `grant`.
-    function computePolicyActorId(PolicyGrant calldata grant) public pure returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                POLICY_ACTOR_TYPEHASH,
-                grant.caller,
-                grant.policy,
-                grant.validAfter,
-                grant.salt,
-                keccak256(grant.policyData)
-            )
-        );
+    /// @notice Computes the 32-byte Keystore `actorId` for `(caller, grant)`.
+    function computePolicyActorId(address caller, PolicyGrant calldata grant) public pure returns (bytes32) {
+        return
+            keccak256(abi.encode(POLICY_ACTOR_TYPEHASH, caller, grant.policy, grant.salt, keccak256(grant.policyData)));
     }
 
-    /// @notice Executes `grant` if it is a live ({Keystore.POLICY_AUTHENTICATOR}, {Scopes.POLICY}) actor in {Keystore}.
-    ///         On first use, the caller (session key, sub-account, or subscription service) supplies the account's
-    ///         signed `0x03` config change in `account_changes` before `calls` run; subsequent uses carry no `0x03`.
+    /// @notice Executes `grant` if `(msg.sender, grant)` is a live ({Keystore.POLICY_AUTHENTICATOR}, {Scopes.POLICY})
+    ///         actor in {Keystore}. On first use, `msg.sender` (session key, sub-account, or subscription service)
+    ///         supplies the account's signed `0x03` config change in `account_changes` before `calls` run; subsequent
+    ///         uses carry no `0x03`.
     function executeByPolicy(PolicyGrant calldata grant, bytes calldata callData)
         external
         virtual
@@ -138,19 +124,15 @@ contract DefaultAccount is Receiver {
         _policyExecuting = true;
 
         if (grant.policy == address(0)) revert InvalidPolicy();
-        if (grant.caller != address(0) && msg.sender != grant.caller) {
-            revert UnauthorizedPolicyCaller(msg.sender);
-        }
-        if (grant.validAfter != 0 && block.timestamp < grant.validAfter) revert PolicyGrantNotActive();
 
-        bytes32 actorId = computePolicyActorId(grant);
+        bytes32 actorId = computePolicyActorId(msg.sender, grant);
         Keystore.ActorConfig memory config = KEYSTORE.getActorConfig(address(this), actorId);
         if (config.authenticator != KEYSTORE.POLICY_AUTHENTICATOR() || !Scopes.isPolicy(config.scope)) {
             revert PolicyGrantNotAuthorized(actorId);
         }
 
         (Call[] memory calls, bytes memory postData) =
-            IPolicy(grant.policy).onExecute(actorId, grant.caller, grant.policyData, callData);
+            IPolicy(grant.policy).onExecute(actorId, msg.sender, grant.policyData, callData);
 
         results = new bytes[](calls.length);
         for (uint256 i; i < calls.length; i++) {
@@ -189,10 +171,10 @@ contract DefaultAccount is Receiver {
         return _isAuthorizedCaller(caller);
     }
 
-    /// @notice Returns whether `grant` is currently a live, unexpired policy actor on this account in {Keystore}.
-    function isPolicyAuthorized(PolicyGrant calldata grant) external view returns (bool) {
+    /// @notice Returns whether `(caller, grant)` is currently a live, unexpired policy actor on this account in {Keystore}.
+    function isPolicyAuthorized(address caller, PolicyGrant calldata grant) external view returns (bool) {
         if (grant.policy == address(0)) return false;
-        Keystore.ActorConfig memory config = KEYSTORE.getActorConfig(address(this), computePolicyActorId(grant));
+        Keystore.ActorConfig memory config = KEYSTORE.getActorConfig(address(this), computePolicyActorId(caller, grant));
         return config.authenticator == KEYSTORE.POLICY_AUTHENTICATOR() && Scopes.isPolicy(config.scope);
     }
 

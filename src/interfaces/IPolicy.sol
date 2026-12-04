@@ -12,7 +12,7 @@ interface IPolicy {
     /// @notice Validates the request and returns the calls the account should execute. Revert to refuse.
     ///
     /// @param grantId    The account-scoped policy grant identifier.
-    /// @param caller     The caller bound in the grant (`address(0)` for an open grant).
+    /// @param caller     The caller (`msg.sender`) bound in `grantId`.
     /// @param policyData The policy configuration preimage committed to by `grantId`.
     /// @param callData   The caller's per-use request in a policy-defined format.
     ///

@@ -10,8 +10,8 @@ carries **zero signatures** (preserving rollup calldata compression and post-qua
 ## Flow
 
 1. **Off-chain `0x03` authorization (0 upfront transactions).** An `ADMIN` key signs a `SignedAccountChanges` batch
-   authorizing `actorId = computePolicyActorId(grant)` under `POLICY_AUTHENTICATOR` with `Scopes.POLICY` and optional
-   `uint48 expiry`. Because `expiry` lives in `Keystore.ActorConfig.expiry` rather than `actorId`:
+   authorizing `actorId = computePolicyActorId(caller, grant)` under `POLICY_AUTHENTICATOR` with `Scopes.POLICY` and
+   optional `uint48 expiry`. Because `expiry` lives in `Keystore.ActorConfig.expiry` rather than `actorId`:
    - Expired policy actors are **protocol-prunable**.
    - Renewing a recurring grant (e.g., `$10/mo for another 12 months`) with the same parameters **overwrites the exact
      same slot** in both `Keystore` and `SessionPolicy`.
@@ -19,10 +19,12 @@ carries **zero signatures** (preserving rollup calldata compression and post-qua
    `AA_TX_TYPE` transaction as `tx.sender = caller`:
    - On first use, `account_changes` includes `[0x03, account, channel, sequence, updates, auth]` (try-apply: skipped
      if already landed).
-   - `calls` invokes `account.executeByPolicy(grant, callData)` with zero signatures in calldata.
-   - `DefaultAccount` checks `caller`, `validAfter`, and `KEYSTORE.getActorConfig(address(this), actorId)` (requiring
-     `POLICY_AUTHENTICATOR`, `Scopes.POLICY`, and unexpired liveness), runs `IPolicy.onExecute`, forbids calls targeting
-     `address(this)` or `KEYSTORE`, and guards against reentrancy.
+   - `calls` invokes `account.executeByPolicy(grant, callData)` with zero signatures in calldata (`grant` contains only
+     `{ policy, salt, policyData }` since `caller` is derived directly from `msg.sender`).
+   - `DefaultAccount` computes `actorId = computePolicyActorId(msg.sender, grant)`, checks
+     `KEYSTORE.getActorConfig(address(this), actorId)` (requiring `POLICY_AUTHENTICATOR`, `Scopes.POLICY`, and unexpired
+     liveness), runs `IPolicy.onExecute`, forbids calls targeting `address(this)` or `KEYSTORE`, and guards against
+     reentrancy.
 3. **Surgical revocation (`delete`).** A `0x03` / `applySignedAccountChanges` revoke deletes `_actors[actorId][account]`
    back to zero with **zero tombstones**.
 
