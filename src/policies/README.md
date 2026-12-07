@@ -1,32 +1,23 @@
-# Policies (1-Slot Keystore Records + Stateless Account Execution)
+# Policies (Account-Installed Grants)
 
-Policies combine **1-slot Keystore authorization** (`Keystore.POLICY_AUTHENTICATOR` + `Scopes.POLICY` + normative
-`uint48 expiry`) with **stateless account-layer execution** (as illustrated in the suggested reference
-[`DefaultAccount`](../accounts/DefaultAccount.sol)).
-
-`DefaultAccount` holds **zero persistent storage** (no `authorizedGrants`, no `revokedGrants`), and `calls` calldata
-carries **zero signatures** (preserving rollup calldata compression and post-quantum STARK witness separation).
+Policies let an account authorize an **external caller** (session key, sub-account, or subscription service) to run
+policy-checked calls from the account. The Keystore holds only the account's own actors (`CONFIG`, `OPERATOR`,
+`PAYER`); grants for external callers live in account storage, as illustrated by the suggested reference
+[`DefaultAccount`](../accounts/DefaultAccount.sol).
 
 ## Flow
 
-1. **Off-chain `0x03` authorization (0 upfront transactions).** A `CONFIG` key signs a `SignedAccountChanges` batch
-   authorizing `actorId = computePolicyActorId(caller, grant)` under `POLICY_AUTHENTICATOR` with `Scopes.POLICY` and
-   optional `uint48 expiry`. Because `expiry` lives in `Keystore.ActorConfig.expiry` rather than `actorId`:
-   - Expired policy actors are **protocol-prunable**.
-   - Renewing a recurring grant (e.g., `$10/mo for another 12 months`) with the same parameters **overwrites the exact
-     same slot** in both `Keystore` and `SessionPolicy`.
-2. **Use (`executeByPolicy`).** The authorized `caller` (session key, sub-account, or subscription service) submits an
-   `AA_TX_TYPE` transaction as `tx.sender = caller`:
-   - On first use, `account_changes` includes `[0x03, account, channel, sequence, updates, auth]` (try-apply: skipped
-     if already landed).
-   - `calls` invokes `account.executeByPolicy(grant, callData)` with zero signatures in calldata (`grant` contains only
-     `{ policy, salt, policyData }` since `caller` is derived directly from `msg.sender`).
-   - `DefaultAccount` computes `actorId = computePolicyActorId(msg.sender, grant)`, checks
-     `KEYSTORE.getActorConfig(address(this), actorId)` (requiring `POLICY_AUTHENTICATOR`, `Scopes.POLICY`, and unexpired
-     liveness), runs `IPolicy.onExecute`, forbids calls targeting `address(this)` or `KEYSTORE`, and guards against
-     reentrancy.
-3. **Surgical revocation (`delete`).** A `0x03` / `applySignedAccountChanges` revoke deletes `_actors[actorId][account]`
-   back to zero with **zero tombstones**.
+1. **Install (`installGrant`).** The account installs `grantId = computeGrantId(caller, grant)` with an optional
+   `uint48 expiry` in one 1-slot record (ERC-7201 namespace `eip8130.DefaultAccount.grants`). Installation is an
+   account call: an `AA_TX_TYPE` transaction from the account (self-paid or sponsored), or a direct call from a live
+   operational k1 actor. Renewing a recurring grant (e.g., `$10/mo for another 12 months`) with the same parameters
+   **overwrites the exact same slot** in both `DefaultAccount` and `SessionPolicy`.
+2. **Use (`executeByPolicy`).** The caller submits its own transaction (`tx.sender = caller`) invoking
+   `account.executeByPolicy(grant, callData)` with zero signatures in calldata (`grant` contains only
+   `{ policy, salt, policyData }` since `caller` is derived from `msg.sender`). `DefaultAccount` recomputes `grantId`,
+   checks the record is installed and unexpired, runs `IPolicy.onExecute`, forbids calls targeting `address(this)` or
+   `KEYSTORE`, and guards against reentrancy.
+3. **Revoke (`revokeGrant`).** Deletes the record back to zero with no tombstones.
 
 ## Contracts
 

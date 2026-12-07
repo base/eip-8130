@@ -36,8 +36,8 @@ contract Keystore {
     /// @notice A single actor mutation within a {SignedAccountChanges} batch.
     ///
     /// @dev `authenticator == address(0)` revokes `actorId` (requires `expiry == 0 && scope == 0`).
-    ///      `authenticator != address(0)` authorizes/upserts `actorId` (requires a valid scope for `authenticator`
-    ///      and `!(Scopes.isConfig(scope) && expiry != 0)`).
+    ///      `authenticator != address(0)` authorizes/upserts `actorId` (requires a non-zero scope and
+    ///      `!(Scopes.isConfig(scope) && expiry != 0)`).
     struct ActorUpdate {
         bytes32 actorId;
         address authenticator;
@@ -118,12 +118,6 @@ contract Keystore {
     ///         address(0) is reserved as the empty-slot sentinel and is never a valid authenticator.
     address public constant K1_AUTHENTICATOR = address(1);
 
-    /// @notice Non-signing sentinel authenticator marking an actor as an execution-time policy record
-    ///         (`0x8fFF0e9e56bC594C5452C9e355284b069a00b3Cd`, outside the EIP-1352 precompile range).
-    ///         Valid to authorize in `_actors`, but always rejected in {_authenticate} so policy records can never
-    ///         satisfy {authenticateActor}, {validateSignature}, transaction auth, or config changes.
-    address public constant POLICY_AUTHENTICATOR = Scopes.POLICY_AUTHENTICATOR;
-
     /// @notice One-way AccountState.flags bit: disables the implicit EOA self-actor path and, on chains that
     ///         enshrine EIP-8130, permanently retires legacy transaction types (Types 0–4) and EIP-7702
     ///         authorization tuples signed by the account's native secp256k1 key.
@@ -196,8 +190,7 @@ contract Keystore {
     /// @notice An update targeted the zero actorId.
     error InvalidActorId();
 
-    /// @notice An authorization carried a zero scope, or a policy scope / {POLICY_AUTHENTICATOR} mismatch
-    ///         (a policy record MUST be exactly {Scopes.POLICY} under {POLICY_AUTHENTICATOR}, and vice versa).
+    /// @notice An authorization carried a zero scope.
     error InvalidScope();
 
     /// @notice An authorization set a non-zero expiry on a {Scopes.CONFIG} actor.
@@ -274,7 +267,7 @@ contract Keystore {
     ///      Sets {FLAG_DEFAULT_EOA_REVOKED}; all initial actors have `expiry == 0`.
     ///
     /// @param initialActors Bootstrap actors, strictly ascending by `actorId`, each with a non-zero authenticator and
-    ///        a valid scope for it.
+    ///        a non-zero scope.
     function initializeAccount(InitialActor[] calldata initialActors) external nonZeroAccount(msg.sender) {
         address account = msg.sender;
         if (account.code.length != 0) revert AlreadyDeployed();
@@ -499,7 +492,7 @@ contract Keystore {
             return;
         }
 
-        if (!Scopes.isValidFor(u.authenticator, u.scope)) revert InvalidScope();
+        if (!Scopes.isValid(u.scope)) revert InvalidScope();
         if (Scopes.isConfig(u.scope) && u.expiry != 0) revert ConfigCannotExpire();
 
         // Already-expired sequenced grant: clear any existing actor at actorId without writing dead storage.
@@ -549,7 +542,7 @@ contract Keystore {
             InitialActor memory actor = initialActors[i];
             if (actor.actorId <= previousActorId) revert ActorsNotSortedOrDuplicate();
             if (actor.authenticator == address(0)) revert InvalidAuthenticator();
-            if (!Scopes.isValidFor(actor.authenticator, actor.scope)) revert InvalidScope();
+            if (!Scopes.isValid(actor.scope)) revert InvalidScope();
             previousActorId = actor.actorId;
         }
     }
@@ -563,7 +556,6 @@ contract Keystore {
         address authenticator = address(bytes20(auth[:20]));
         bytes calldata data = auth[20:];
         if (authenticator == address(0)) revert InvalidAuthenticator();
-        if (authenticator == POLICY_AUTHENTICATOR) revert AuthenticationFailed();
         if (authenticator == K1_AUTHENTICATOR) {
             return _authenticateK1(account, hash, data);
         }

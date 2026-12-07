@@ -47,7 +47,7 @@ contract ApplyActorUpdateTest is KeystoreTest {
         uint256 pk = _boundK1Pk(pkSeed);
         (address account,) = _createK1Account(pk);
         uint48 expiry = uint48(bound(uint256(expirySeed), 1, uint256(type(uint48).max)));
-        uint8 scope = (extraBits & ~Scopes.POLICY) | Scopes.CONFIG;
+        uint8 scope = extraBits | Scopes.CONFIG;
 
         Keystore.SignedAccountChanges memory s =
             _localBatch(pk, account, _one(_authorizeUpdate(ACTOR_A, k1Authenticator, scope, expiry)));

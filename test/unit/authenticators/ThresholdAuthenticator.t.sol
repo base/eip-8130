@@ -224,13 +224,11 @@ contract ThresholdAuthenticatorTest is KeystoreTest {
             ThresholdAuthenticator.Config({salt: bytes32(0), version: 0, threshold: 1, owners: delLeaf})
         );
 
-        ThresholdAuthenticator.Owner[] memory polLeaf = new ThresholdAuthenticator.Owner[](1);
-        polLeaf[0] = ThresholdAuthenticator.Owner({
-            authenticator: keystore.POLICY_AUTHENTICATOR(), actorId: bytes32(uint256(1)), weight: 1
-        });
+        ThresholdAuthenticator.Owner[] memory zeroLeaf = new ThresholdAuthenticator.Owner[](1);
+        zeroLeaf[0] = ThresholdAuthenticator.Owner({authenticator: address(0), actorId: bytes32(uint256(1)), weight: 1});
         vm.expectRevert(ThresholdAuthenticator.InvalidOwnerAuthenticator.selector);
         thresholdAuthenticator.computeConfigHash(
-            ThresholdAuthenticator.Config({salt: bytes32(0), version: 0, threshold: 1, owners: polLeaf})
+            ThresholdAuthenticator.Config({salt: bytes32(0), version: 0, threshold: 1, owners: zeroLeaf})
         );
     }
 

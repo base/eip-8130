@@ -19,30 +19,38 @@ struct Call {
     bytes data;
 }
 
-/// @notice Suggested stateless reference smart-account implementation for EIP-8130.
+/// @notice Suggested reference smart-account implementation for EIP-8130.
 ///         NOT required by EIP-8130 — accounts may run any bytecode.
 ///
 ///         Provides:
 ///           - Batched execution ({execute}, {executeBatch}) for `address(this)` and live operational k1 actors
 ///           - ERC-1271 ({isValidSignature}) backed by {Keystore.validateSignature} and {Scopes.isOperator}
-///           - Zero-storage policy execution ({executeByPolicy}) backed by 1-slot {Keystore.POLICY_AUTHENTICATOR}
-///             records (`Scopes.POLICY`): authorization, protocol-prunable expiry, surgical revocation (`delete`),
-///             and slot-overwriting renewals all live in {Keystore} via `applySignedAccountChanges` / `0x03`, keeping
-///             this account completely stateless and execution calldata free of signatures
+///           - Policy grants for external callers ({installGrant}, {revokeGrant}, {executeByPolicy}): the account
+///             installs a 1-slot grant record in its own storage from an operational call, and the bound caller
+///             later executes it from its own transactions with no signatures in calldata
 ///
 /// @author Coinbase
 contract DefaultAccount is Receiver {
-    /// @notice A policy grant whose hash (together with `msg.sender`) is registered as `actorId` in {Keystore} under
-    ///         {Keystore.POLICY_AUTHENTICATOR} with {Scopes.POLICY}. Expiry lives natively in
-    ///         `Keystore.ActorConfig.expiry` so expired grants are protocol-prunable and renewals overwrite the exact
-    ///         same slot in both {Keystore} and stateful policies.
+    /// @notice A policy grant. Together with its bound caller it hashes to `grantId` ({computeGrantId}); keeping
+    ///         `salt` constant across renewals overwrites the same slots here and in stateful policies.
     struct PolicyGrant {
         address policy; // IPolicy implementation
         bytes32 salt; // Isolates distinct grants/budgets; kept constant across renewals to overwrite slots
         bytes policyData; // Policy-specific configuration preimage
     }
 
-    /// @notice The Keystore system contract holding this account's actors and policy records.
+    /// @notice An installed grant record: one slot per `grantId`.
+    struct GrantRecord {
+        bool installed;
+        uint48 expiry; // Unix seconds; 0 = no expiry
+    }
+
+    /// @custom:storage-location erc7201:eip8130.DefaultAccount.grants
+    struct GrantStorage {
+        mapping(bytes32 grantId => GrantRecord) grants;
+    }
+
+    /// @notice The Keystore system contract holding this account's actors.
     Keystore public immutable KEYSTORE;
 
     /// @notice ERC-1271 magic value: bytes4(keccak256("isValidSignature(bytes32,bytes)")).
@@ -51,9 +59,13 @@ contract DefaultAccount is Receiver {
     /// @notice ERC-1271 failure sentinel.
     bytes4 internal constant ERC1271_INVALID = 0xffffffff;
 
-    /// @notice Typehash for `(caller, PolicyGrant)` -> `actorId`.
-    bytes32 public constant POLICY_ACTOR_TYPEHASH =
-        keccak256("PolicyActorBinding(address caller,address policy,bytes32 salt,bytes policyData)");
+    /// @notice Typehash for `(caller, PolicyGrant)` -> `grantId`.
+    bytes32 public constant POLICY_GRANT_TYPEHASH =
+        keccak256("PolicyGrant(address caller,address policy,bytes32 salt,bytes policyData)");
+
+    /// @dev keccak256(abi.encode(uint256(keccak256("eip8130.DefaultAccount.grants")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 private constant GRANT_STORAGE_LOCATION =
+        0x8a1116799687e027a5d24abb8e35913752215680028e88c1b8e5d1084f8d5800;
 
     /// @notice The caller lacks the required operational authority.
     error UnauthorizedCaller();
@@ -61,9 +73,14 @@ contract DefaultAccount is Receiver {
     /// @notice The policy address in a grant was `address(0)`.
     error InvalidPolicy();
 
-    /// @notice The policy grant is not a live (`POLICY_AUTHENTICATOR`, `Scopes.POLICY`) actor in {Keystore}
-    ///         for `(msg.sender, grant)` (never authorized, wrong caller, revoked, or expired).
-    error PolicyGrantNotAuthorized(bytes32 actorId);
+    /// @notice A grant was installed for the zero caller.
+    error InvalidGrantCaller();
+
+    /// @notice A grant was installed with an expiry already in the past.
+    error InvalidGrantExpiry();
+
+    /// @notice `grantId` is not a live grant on this account (never installed, wrong caller, revoked, or expired).
+    error PolicyGrantNotAuthorized(bytes32 grantId);
 
     /// @notice A policy returned a call targeting `address(this)` or `KEYSTORE`.
     error PolicyCallTargetNotAllowed(address target);
@@ -71,8 +88,14 @@ contract DefaultAccount is Receiver {
     /// @notice {executeByPolicy} was re-entered while a policy execution was already active.
     error PolicyReentrancy();
 
-    /// @notice Emitted when a Keystore-authorized policy grant executes.
-    event PolicyExecuted(bytes32 indexed actorId, address indexed policy, address indexed caller);
+    /// @notice Emitted when a grant is installed or renewed.
+    event GrantInstalled(bytes32 indexed grantId, address indexed caller, address indexed policy, uint48 expiry);
+
+    /// @notice Emitted when a grant is revoked.
+    event GrantRevoked(bytes32 indexed grantId);
+
+    /// @notice Emitted when a policy grant executes.
+    event PolicyExecuted(bytes32 indexed grantId, address indexed policy, address indexed caller);
 
     /// @dev Transient reentrancy flag set for the duration of {executeByPolicy}.
     bool internal transient _policyExecuting;
@@ -102,19 +125,42 @@ contract DefaultAccount is Receiver {
     }
 
     // ══════════════════════════════════════════════
-    //  KEYSTORE-BACKED STATELESS POLICY EXECUTION
+    //  POLICY GRANTS
     // ══════════════════════════════════════════════
 
-    /// @notice Computes the 32-byte Keystore `actorId` for `(caller, grant)`.
-    function computePolicyActorId(address caller, PolicyGrant calldata grant) public pure returns (bytes32) {
+    /// @notice Computes the account-scoped `grantId` for `(caller, grant)`.
+    function computeGrantId(address caller, PolicyGrant calldata grant) public pure returns (bytes32) {
         return
-            keccak256(abi.encode(POLICY_ACTOR_TYPEHASH, caller, grant.policy, grant.salt, keccak256(grant.policyData)));
+            keccak256(abi.encode(POLICY_GRANT_TYPEHASH, caller, grant.policy, grant.salt, keccak256(grant.policyData)));
     }
 
-    /// @notice Executes `grant` if `(msg.sender, grant)` is a live ({Keystore.POLICY_AUTHENTICATOR}, {Scopes.POLICY})
-    ///         actor in {Keystore}. On first use, `msg.sender` (session key, sub-account, or subscription service)
-    ///         supplies the account's signed `0x03` config change in `account_changes` before `calls` run; subsequent
-    ///         uses carry no `0x03`.
+    /// @notice Installs (or renews, overwriting the same slot) `grant` for `caller` until `expiry` (`0` = none).
+    ///         Callable by `address(this)` (e.g. an `AA_TX_TYPE` call from the account, sponsored or self-paid) or a
+    ///         live operational k1 actor.
+    function installGrant(address caller, PolicyGrant calldata grant, uint48 expiry)
+        external
+        virtual
+        returns (bytes32 grantId)
+    {
+        if (!_isAuthorizedCaller(msg.sender)) revert UnauthorizedCaller();
+        if (caller == address(0)) revert InvalidGrantCaller();
+        if (grant.policy == address(0)) revert InvalidPolicy();
+        if (expiry != 0 && expiry < block.timestamp) revert InvalidGrantExpiry();
+
+        grantId = computeGrantId(caller, grant);
+        _grantStorage().grants[grantId] = GrantRecord({installed: true, expiry: expiry});
+        emit GrantInstalled(grantId, caller, grant.policy, expiry);
+    }
+
+    /// @notice Revokes `grantId`, clearing its slot. Same authority as {installGrant}.
+    function revokeGrant(bytes32 grantId) external virtual {
+        if (!_isAuthorizedCaller(msg.sender)) revert UnauthorizedCaller();
+        delete _grantStorage().grants[grantId];
+        emit GrantRevoked(grantId);
+    }
+
+    /// @notice Executes `grant` if `(msg.sender, grant)` is a live installed grant. `msg.sender` (session key,
+    ///         sub-account, or subscription service) originates its own transaction; calldata carries no signatures.
     function executeByPolicy(PolicyGrant calldata grant, bytes calldata callData)
         external
         virtual
@@ -125,14 +171,11 @@ contract DefaultAccount is Receiver {
 
         if (grant.policy == address(0)) revert InvalidPolicy();
 
-        bytes32 actorId = computePolicyActorId(msg.sender, grant);
-        Keystore.ActorConfig memory config = KEYSTORE.getActorConfig(address(this), actorId);
-        if (config.authenticator != KEYSTORE.POLICY_AUTHENTICATOR() || !Scopes.isPolicy(config.scope)) {
-            revert PolicyGrantNotAuthorized(actorId);
-        }
+        bytes32 grantId = computeGrantId(msg.sender, grant);
+        if (!_isGrantLive(grantId)) revert PolicyGrantNotAuthorized(grantId);
 
         (Call[] memory calls, bytes memory postData) =
-            IPolicy(grant.policy).onExecute(actorId, msg.sender, grant.policyData, callData);
+            IPolicy(grant.policy).onExecute(grantId, msg.sender, grant.policyData, callData);
 
         results = new bytes[](calls.length);
         for (uint256 i; i < calls.length; i++) {
@@ -142,10 +185,10 @@ contract DefaultAccount is Receiver {
             if (!success) LibCall.bubbleUpRevert(result);
             results[i] = result;
         }
-        if (postData.length != 0) IPolicy(grant.policy).onPostExecute(actorId, postData);
+        if (postData.length != 0) IPolicy(grant.policy).onPostExecute(grantId, postData);
 
         _policyExecuting = false;
-        emit PolicyExecuted(actorId, grant.policy, msg.sender);
+        emit PolicyExecuted(grantId, grant.policy, msg.sender);
     }
 
     // ══════════════════════════════════════════════
@@ -171,16 +214,31 @@ contract DefaultAccount is Receiver {
         return _isAuthorizedCaller(caller);
     }
 
-    /// @notice Returns whether `(caller, grant)` is currently a live, unexpired policy actor on this account in {Keystore}.
+    /// @notice Returns whether `(caller, grant)` is currently a live, unexpired grant on this account.
     function isPolicyAuthorized(address caller, PolicyGrant calldata grant) external view returns (bool) {
         if (grant.policy == address(0)) return false;
-        Keystore.ActorConfig memory config = KEYSTORE.getActorConfig(address(this), computePolicyActorId(caller, grant));
-        return config.authenticator == KEYSTORE.POLICY_AUTHENTICATOR() && Scopes.isPolicy(config.scope);
+        return _isGrantLive(computeGrantId(caller, grant));
+    }
+
+    /// @notice Returns the stored record for `grantId` (including expired records not yet revoked or renewed).
+    function getGrant(bytes32 grantId) external view returns (GrantRecord memory) {
+        return _grantStorage().grants[grantId];
     }
 
     // ══════════════════════════════════════════════
     //  INTERNALS
     // ══════════════════════════════════════════════
+
+    function _isGrantLive(bytes32 grantId) internal view returns (bool) {
+        GrantRecord memory record = _grantStorage().grants[grantId];
+        return record.installed && (record.expiry == 0 || block.timestamp <= record.expiry);
+    }
+
+    function _grantStorage() private pure returns (GrantStorage storage $) {
+        assembly ("memory-safe") {
+            $.slot := GRANT_STORAGE_LOCATION
+        }
+    }
 
     function _isAuthorizedCaller(address caller) internal view virtual returns (bool) {
         if (caller == address(this)) return true;

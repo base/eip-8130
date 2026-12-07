@@ -56,29 +56,27 @@ contract AuthenticateTest is KeystoreTest {
         keystore.authenticateActor(account, wrongHash, auth);
     }
 
-    function test_authenticateActor_revert_policyAuthenticatorCannotSign(
-        uint256 ownerSeed,
-        bytes32 policyActorId,
-        bytes32 hash,
-        bytes calldata extraData
-    ) public {
-        vm.assume(policyActorId != bytes32(0));
+    /// @notice Reserved scope bits (3–7) are stored verbatim and authenticate, but grant no capability.
+    function test_reservedScopeBits_storedButGrantNothing(uint256 ownerSeed, uint256 keySeed, bytes32 hash, uint8 bits)
+        public
+    {
         uint256 ownerPk = _boundK1Pk(ownerSeed);
+        uint256 keyPk = _boundK1Pk(keySeed);
+        vm.assume(vm.addr(ownerPk) != vm.addr(keyPk));
+        uint8 scope = bits & ~Scopes.OWNER;
+        vm.assume(scope != 0);
         (address account,) = _createK1Account(ownerPk);
 
-        address policyAuth = keystore.POLICY_AUTHENTICATOR();
-        _authorizeActorWithScope(account, ownerPk, policyActorId, policyAuth, Scopes.POLICY);
+        bytes32 actorId = bytes32(uint256(uint160(vm.addr(keyPk))));
+        _authorizeActorWithScope(account, ownerPk, actorId, k1Authenticator, scope);
+        assertEq(keystore.getActorConfig(account, actorId).scope, scope);
 
-        Keystore.ActorConfig memory cfg = keystore.getActorConfig(account, policyActorId);
-        assertEq(cfg.authenticator, policyAuth);
-        assertEq(cfg.scope, Scopes.POLICY);
-
-        bytes memory auth = abi.encodePacked(policyAuth, extraData);
-        vm.expectRevert(Keystore.AuthenticationFailed.selector);
-        keystore.authenticateActor(account, hash, auth);
-
-        vm.expectRevert(Keystore.AuthenticationFailed.selector);
-        keystore.validateSignature(account, hash, _wrapLocal(auth));
+        assertEq(keystore.authenticateActor(account, hash, _buildK1Auth(keyPk, hash)), actorId);
+        (, uint8 got) = keystore.validateSignature(
+            account, hash, _wrapLocal(_buildK1Auth(keyPk, keystore.replaySafeHash(account, block.chainid, hash)))
+        );
+        assertEq(got, scope);
+        assertFalse(Scopes.isConfig(got) || Scopes.isOperator(got) || Scopes.isPayer(got));
     }
 
     function test_authenticateActor_revert_authenticatorMismatch_k1Unregistered(

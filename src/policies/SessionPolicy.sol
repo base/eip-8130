@@ -12,10 +12,9 @@ import {RecurringAllowance} from "./RecurringAllowance.sol";
 /// @notice Example unaudited session-key policy combining a call-target allowlist, per-target function-selector
 ///         allowlists, per-asset recipient allowlists, and per-token / native-ETH recurring or one-time spend limits.
 ///
-/// @dev Designed to be called through a stateless account's policy executor (e.g. {DefaultAccount.executeByPolicy}).
-///      Authorization, protocol-prunable expiry, surgical `delete` revocation, and slot-overwriting renewal live in
-///      {Keystore} (`POLICY_AUTHENTICATOR` + `Scopes.POLICY` via `0x03`); this contract stores only mutable spend
-///      usage keyed by `(account, grantId, token)`.
+/// @dev Designed to be called through an account's policy executor (e.g. {DefaultAccount.executeByPolicy}).
+///      Authorization, expiry, revocation, and slot-overwriting renewal live in the account's grant record; this
+///      contract stores only mutable spend usage keyed by `(account, grantId, token)`.
 ///      Open grants (`caller == address(0)`) are refused: this policy requires a caller-bound grant.
 contract SessionPolicy is Policy {
     using RecurringAllowance for RecurringAllowance.State;

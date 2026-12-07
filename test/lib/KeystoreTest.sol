@@ -48,6 +48,16 @@ contract KeystoreTest is Test {
         return keystore.getActorConfig(account, actorId).authenticator != address(0);
     }
 
+    // ── Policy grant helper (installed by the account itself) ──
+
+    function _installGrant(address account, address caller, DefaultAccount.PolicyGrant memory grant, uint48 expiry)
+        internal
+        returns (bytes32 grantId)
+    {
+        vm.prank(account);
+        grantId = DefaultAccount(payable(account)).installGrant(caller, grant, expiry);
+    }
+
     // ── Bytecode helpers ──
 
     function _computeERC1167Bytecode(address implementation) internal pure returns (bytes memory) {

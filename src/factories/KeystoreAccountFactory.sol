@@ -53,7 +53,7 @@ contract KeystoreAccountFactory {
     /// @notice An initial actor specified `address(0)` as authenticator.
     error InvalidAuthenticator();
 
-    /// @notice An initial actor specified a zero scope, or a policy scope / `POLICY_AUTHENTICATOR` mismatch.
+    /// @notice An initial actor specified a zero scope.
     error InvalidScope();
 
     /// @notice CREATE2 failed to deploy the proxy at the predicted address.
@@ -120,7 +120,7 @@ contract KeystoreAccountFactory {
             Keystore.InitialActor calldata actor = initialActors[i];
             if (actor.actorId <= previousActorId) revert ActorsNotSortedOrDuplicate();
             if (actor.authenticator == address(0)) revert InvalidAuthenticator();
-            if (!Scopes.isValidFor(actor.authenticator, actor.scope)) revert InvalidScope();
+            if (!Scopes.isValid(actor.scope)) revert InvalidScope();
             previousActorId = actor.actorId;
         }
     }

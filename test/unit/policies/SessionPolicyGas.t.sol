@@ -3,14 +3,12 @@ pragma solidity ^0.8.30;
 
 import {console} from "forge-std/Test.sol";
 
-import {Keystore} from "../../../src/Keystore.sol";
 import {DefaultAccount} from "../../../src/accounts/DefaultAccount.sol";
-import {Scopes} from "../../../src/libraries/Scopes.sol";
 import {SessionPolicy} from "../../../src/policies/SessionPolicy.sol";
 import {KeystoreTest} from "../../lib/KeystoreTest.sol";
 import {SessionMockERC20, SessionMockTarget} from "./SessionPolicy.t.sol";
 
-/// @notice Gas benchmarks for {SessionPolicy} driven through stateless {DefaultAccount.executeByPolicy} + {Keystore}.
+/// @notice Gas benchmarks for {SessionPolicy} driven through {DefaultAccount.executeByPolicy} with an account-installed grant.
 contract SessionPolicyGasTest is KeystoreTest {
     SessionPolicy internal policy;
     SessionMockERC20 internal token;
@@ -54,16 +52,6 @@ contract SessionPolicyGasTest is KeystoreTest {
                 })
             )
         });
-        bytes32 actorId = DefaultAccount(payable(account)).computePolicyActorId(sessionKey, lastGrant);
-        Keystore.SignedAccountChanges memory batch = _localBatch(
-            ROOT_PK,
-            account,
-            _one(
-                _authorizeUpdate(
-                    actorId, keystore.POLICY_AUTHENTICATOR(), Scopes.POLICY, uint48(block.timestamp + 365 days)
-                )
-            )
-        );
 
         SessionPolicy.Action[] memory actions = new SessionPolicy.Action[](1);
         actions[0] = SessionPolicy.Action({
@@ -71,9 +59,14 @@ contract SessionPolicyGasTest is KeystoreTest {
         });
         bytes memory cd = abi.encode(actions);
 
-        vm.startPrank(sessionKey);
+        uint48 expiry = uint48(block.timestamp + 365 days);
+        vm.prank(account);
         uint256 g0 = gasleft();
-        keystore.applySignedAccountChanges(account, batch);
+        DefaultAccount(payable(account)).installGrant(sessionKey, lastGrant, expiry);
+        uint256 installGas = g0 - gasleft();
+
+        vm.startPrank(sessionKey);
+        g0 = gasleft();
         DefaultAccount(payable(account)).executeByPolicy(lastGrant, cd);
         uint256 firstUseGas = g0 - gasleft();
 
@@ -82,7 +75,8 @@ contract SessionPolicyGasTest is KeystoreTest {
         uint256 repeatGas = g0 - gasleft();
         vm.stopPrank();
 
-        console.log("applySignedAccountChanges + executeByPolicy (first use):", firstUseGas);
-        console.log("executeByPolicy (repeat, stateless account):", repeatGas);
+        console.log("installGrant (account call):", installGas);
+        console.log("executeByPolicy (first use):", firstUseGas);
+        console.log("executeByPolicy (repeat):", repeatGas);
     }
 }
