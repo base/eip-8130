@@ -170,10 +170,8 @@ contract ApplyActorUpdateTest is KeystoreTest {
         _applyLocal(pk, account, _one(_authorizeUpdate(actorId, k1Authenticator, Scopes.OPERATOR, 0)));
 
         bytes32 hash = keccak256("round-trip");
-        (bytes32 resolvedId, uint8 scope, uint48 expiry) =
-            keystore.authenticateActor(account, hash, _buildK1Auth(actorPk, hash));
+        (bytes32 resolvedId, uint8 scope) = keystore.authenticateActor(account, hash, _buildK1Auth(actorPk, hash));
         assertEq(resolvedId, actorId);
         assertEq(scope, Scopes.OPERATOR);
-        assertEq(expiry, 0);
     }
 }

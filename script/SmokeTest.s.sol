@@ -36,8 +36,8 @@ contract SmokeTest is Script {
         bytes32 testHash = keccak256("hello EIP-8130");
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, testHash);
         bytes memory auth = abi.encodePacked(k1Auth, r, s, v);
-        (bytes32 resolvedId, uint8 scope, uint48 expiry) = keystore.authenticateActor(account, testHash, auth);
-        require(resolvedId == actorId && scope == Scopes.OWNER && expiry == 0, "auth mismatch");
+        (bytes32 resolvedId, uint8 scope) = keystore.authenticateActor(account, testHash, auth);
+        require(resolvedId == actorId && scope == Scopes.OWNER, "auth mismatch");
         console.log("[PASS] K1 authenticateActor");
 
         // 4. Verify 45-byte ERC-1167 proxy

@@ -79,7 +79,7 @@ contract DelegateAuthenticatorTest is KeystoreTest {
         );
     }
 
-    /// @notice Expired nested OPERATOR actor on B is rejected (DelegateAuthenticator explicitly enforces expiry).
+    /// @notice Expired nested OPERATOR actor on B is rejected: the Keystore treats it as unregistered.
     function test_authenticate_revert_expiredNestedOperator(uint256 ownerSeed, uint256 opSeed, bytes32 hash) public {
         uint256 ownerPk = _boundK1Pk(ownerSeed);
         uint256 opPk = _boundK1Pk(opSeed);
@@ -125,7 +125,7 @@ contract DelegateAuthenticatorTest is KeystoreTest {
         bytes memory ownerAuth = abi.encodePacked(
             address(delegateAuthenticator), _data(accountB, Scopes.OWNER, _buildK1Auth(bOwnerPk, hash))
         );
-        (bytes32 id1, uint8 s1,) = keystore.authenticateActor(accountA, hash, ownerAuth);
+        (bytes32 id1, uint8 s1) = keystore.authenticateActor(accountA, hash, ownerAuth);
         assertEq(id1, ownerClass);
         assertEq(s1, Scopes.OWNER);
 
@@ -133,7 +133,7 @@ contract DelegateAuthenticatorTest is KeystoreTest {
         bytes memory opAuth = abi.encodePacked(
             address(delegateAuthenticator), _data(accountB, Scopes.OPERATOR, _buildK1Auth(bOpPk, hash))
         );
-        (bytes32 id2, uint8 s2,) = keystore.authenticateActor(accountA, hash, opAuth);
+        (bytes32 id2, uint8 s2) = keystore.authenticateActor(accountA, hash, opAuth);
         assertEq(id2, operatorClass);
         assertEq(s2, Scopes.OPERATOR);
 

@@ -366,9 +366,8 @@ contract Keystore {
         }
 
         bytes32 digest = changesDigest(account, batch.channel, batch.sequence, batch.updates);
-        (, uint8 scope, uint48 expiry) = authenticateActor(account, digest, batch.signature);
+        (, uint8 scope) = authenticateActor(account, digest, batch.signature);
         if (!Scopes.isConfig(scope)) revert UnauthorizedAccountChange();
-        if (_isExpired(expiry)) revert ActorExpired();
 
         uint256 n = batch.updates.length;
         for (uint256 i; i < n; i++) {
@@ -423,7 +422,7 @@ contract Keystore {
     }
 
     /// @notice Validates a typed-envelope signature (`sigType(1) ‖ authenticator(20) ‖ data`) over an app `hash`,
-    ///         enforcing actor expiry and returning the verified `(actorId, scope)`.
+    ///         returning the verified live `(actorId, scope)`.
     function validateSignature(address account, bytes32 hash, bytes calldata auth)
         external
         view
@@ -435,20 +434,15 @@ contract Keystore {
         if (sigTypeByte > uint8(type(SignatureType).max)) revert UnknownSignatureType(sigTypeByte);
 
         bytes32 digest = envelopeDigest(SignatureType(sigTypeByte), account, hash);
-        uint48 expiry;
-        (actorId, scope, expiry) = authenticateActor(account, digest, auth[1:]);
-        if (_isExpired(expiry)) revert ActorExpired();
+        return authenticateActor(account, digest, auth[1:]);
     }
 
-    /// @notice Authenticates a raw digest using `auth = authenticator(20) ‖ data`, returning `(actorId, scope, expiry)`.
-    ///
-    /// @dev Deliberately does NOT read `block.timestamp` so consumers with restricted validation environments
-    ///      (such as EIP-8141 `VERIFY` frames) can enforce `expiry` via their own expiry mechanism (e.g.
-    ///      `EXPIRY_VERIFIER`). Callers MUST enforce `expiry == 0 || block.timestamp <= expiry`.
+    /// @notice Authenticates a raw digest using `auth = authenticator(20) ‖ data`, returning the live
+    ///         `(actorId, scope)`. An expired actor is treated as unregistered and reverts {ActorExpired}.
     function authenticateActor(address account, bytes32 hash, bytes calldata auth)
         public
         view
-        returns (bytes32 actorId, uint8 scope, uint48 expiry)
+        returns (bytes32 actorId, uint8 scope)
     {
         if (auth.length < 20) revert InvalidAuthLength();
         return _authenticate(account, hash, address(bytes20(auth[:20])), auth[20:]);
@@ -563,7 +557,7 @@ contract Keystore {
     function _authenticate(address account, bytes32 hash, address authenticator, bytes calldata data)
         private
         view
-        returns (bytes32 actorId, uint8 scope, uint48 expiry)
+        returns (bytes32 actorId, uint8 scope)
     {
         if (authenticator == address(0)) revert InvalidAuthenticator();
         if (authenticator == POLICY_AUTHENTICATOR) revert AuthenticationFailed();
@@ -576,19 +570,20 @@ contract Keystore {
 
         ActorConfig memory config = _actors[actorId][account];
         if (config.authenticator != authenticator) revert AuthenticatorMismatch();
-        return (actorId, config.scope, config.expiry);
+        if (_isExpired(config.expiry)) revert ActorExpired();
+        return (actorId, config.scope);
     }
 
     function _authenticateK1(address account, bytes32 hash, bytes calldata data)
         private
         view
-        returns (bytes32 actorId, uint8 scope, uint48 expiry)
+        returns (bytes32 actorId, uint8 scope)
     {
         address recovered = _recoverSigner(hash, data);
         if (recovered == address(0)) revert InvalidSignature();
 
         if (recovered == account && (_accountState[account].flags & FLAG_DEFAULT_EOA_REVOKED == 0)) {
-            return (_selfActorId(account), Scopes.OWNER, 0);
+            return (_selfActorId(account), Scopes.OWNER);
         }
 
         actorId = ActorId.fromAddress(recovered);
@@ -597,7 +592,8 @@ contract Keystore {
             if (recovered == account) revert DefaultEoaRevoked();
             revert AuthenticatorMismatch();
         }
-        return (actorId, config.scope, config.expiry);
+        if (_isExpired(config.expiry)) revert ActorExpired();
+        return (actorId, config.scope);
     }
 
     function _selfActorId(address account) private pure returns (bytes32) {
