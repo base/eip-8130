@@ -125,17 +125,17 @@ contract DelegateAuthenticatorTest is KeystoreTest {
         bytes memory ownerAuth = abi.encodePacked(
             address(delegateAuthenticator), _data(accountB, Scopes.OWNER, _buildK1Auth(bOwnerPk, hash))
         );
-        (bytes32 id1, uint8 s1) = keystore.authenticateActor(accountA, hash, ownerAuth);
+        bytes32 id1 = keystore.authenticateActor(accountA, hash, ownerAuth);
         assertEq(id1, ownerClass);
-        assertEq(s1, Scopes.OWNER);
+        assertEq(keystore.getActorConfig(accountA, id1).scope, Scopes.OWNER);
 
         // B's operator authenticates on A with OPERATOR scope through the OPERATOR class.
         bytes memory opAuth = abi.encodePacked(
             address(delegateAuthenticator), _data(accountB, Scopes.OPERATOR, _buildK1Auth(bOpPk, hash))
         );
-        (bytes32 id2, uint8 s2) = keystore.authenticateActor(accountA, hash, opAuth);
+        bytes32 id2 = keystore.authenticateActor(accountA, hash, opAuth);
         assertEq(id2, operatorClass);
-        assertEq(s2, Scopes.OPERATOR);
+        assertEq(keystore.getActorConfig(accountA, id2).scope, Scopes.OPERATOR);
 
         // B's operator cannot claim the OWNER class.
         bytes memory escalation = _data(accountB, Scopes.OWNER, _buildK1Auth(bOpPk, hash));

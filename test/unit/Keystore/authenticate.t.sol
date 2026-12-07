@@ -242,9 +242,9 @@ contract AuthenticateTest is KeystoreTest {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
 
-        (bytes32 actorId, uint8 scope) = keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
+        bytes32 actorId = keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
         assertEq(actorId, bytes32(uint256(uint160(eoa))));
-        assertEq(scope, Scopes.OWNER);
+        assertEq(keystore.getActorConfig(eoa, actorId).scope, Scopes.OWNER);
     }
 
     /// @notice An expired actor is unregistered: authenticateActor, validateSignature, and getActorConfig all reject it.
@@ -266,9 +266,8 @@ contract AuthenticateTest is KeystoreTest {
 
         // Live until expiry (inclusive).
         vm.warp(uint256(expiry));
-        (bytes32 outId, uint8 outScope) = keystore.authenticateActor(account, hash, _buildK1Auth(opPk, hash));
-        assertEq(outId, opId);
-        assertEq(outScope, Scopes.OPERATOR);
+        assertEq(keystore.authenticateActor(account, hash, _buildK1Auth(opPk, hash)), opId);
+        assertEq(keystore.getActorConfig(account, opId).scope, Scopes.OPERATOR);
 
         vm.warp(uint256(expiry) + 1);
 
@@ -298,19 +297,19 @@ contract AuthenticateTest is KeystoreTest {
 
         // P-256
         _authorizeActorWithScope(account, ownerPk, pid, address(p256Authenticator), scope);
-        (bytes32 outId, uint8 outScope) = keystore.authenticateActor(
+        bytes32 outId = keystore.authenticateActor(
             account, hash, abi.encodePacked(address(p256Authenticator), _p256SignData(pk, hash))
         );
         assertEq(outId, pid);
-        assertEq(outScope, scope);
+        assertEq(keystore.getActorConfig(account, outId).scope, scope);
 
         // Re-assign same actorId to WebAuthn
         _authorizeActorWithScope(account, ownerPk, pid, address(webAuthnAuthenticator), scope);
-        (outId, outScope) = keystore.authenticateActor(
+        outId = keystore.authenticateActor(
             account, hash, abi.encodePacked(address(webAuthnAuthenticator), _webauthnSignData(pk, hash))
         );
         assertEq(outId, pid);
-        assertEq(outScope, scope);
+        assertEq(keystore.getActorConfig(account, outId).scope, scope);
     }
 
     /// @notice Downgrading an EOA's self-actorId moves it into `_actors`, permanently sets FLAG_DEFAULT_EOA_REVOKED,
@@ -328,9 +327,8 @@ contract AuthenticateTest is KeystoreTest {
         _authorizeActorWithExpiry(eoa, eoaPk, selfId, k1Authenticator, Scopes.OPERATOR, expiry);
 
         assertTrue((keystore.getAccountState(eoa).flags & keystore.FLAG_DEFAULT_EOA_REVOKED()) != 0);
-        (bytes32 outId, uint8 outScope) = keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
-        assertEq(outId, selfId);
-        assertEq(outScope, Scopes.OPERATOR);
+        assertEq(keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash)), selfId);
+        assertEq(keystore.getActorConfig(eoa, selfId).scope, Scopes.OPERATOR);
         assertEq(keystore.getActorConfig(eoa, selfId).expiry, expiry);
     }
 
@@ -344,10 +342,11 @@ contract AuthenticateTest is KeystoreTest {
         (address accountB,) = _createK1AccountWithSalt(ownerPk, saltB);
 
         bytes memory auth = _buildK1Auth(ownerPk, hash);
-        (, uint8 scopeA) = keystore.authenticateActor(accountA, hash, auth);
-        (, uint8 scopeB) = keystore.authenticateActor(accountB, hash, auth);
-        assertEq(scopeA, Scopes.OWNER);
-        assertEq(scopeB, Scopes.OWNER);
+        bytes32 idA = keystore.authenticateActor(accountA, hash, auth);
+        bytes32 idB = keystore.authenticateActor(accountB, hash, auth);
+        assertEq(idA, idB);
+        assertEq(keystore.getActorConfig(accountA, idA).scope, Scopes.OWNER);
+        assertEq(keystore.getActorConfig(accountB, idB).scope, Scopes.OWNER);
     }
 
     // ══════════════════════════════════════════════

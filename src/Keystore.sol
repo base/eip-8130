@@ -366,7 +366,7 @@ contract Keystore {
         }
 
         bytes32 digest = changesDigest(account, batch.channel, batch.sequence, batch.updates);
-        (, uint8 scope) = authenticateActor(account, digest, batch.signature);
+        (, uint8 scope) = _authenticate(account, digest, batch.signature);
         if (!Scopes.isConfig(scope)) revert UnauthorizedAccountChange();
 
         uint256 n = batch.updates.length;
@@ -434,18 +434,18 @@ contract Keystore {
         if (sigTypeByte > uint8(type(SignatureType).max)) revert UnknownSignatureType(sigTypeByte);
 
         bytes32 digest = envelopeDigest(SignatureType(sigTypeByte), account, hash);
-        return authenticateActor(account, digest, auth[1:]);
+        return _authenticate(account, digest, auth[1:]);
     }
 
-    /// @notice Authenticates a raw digest using `auth = authenticator(20) ‖ data`, returning the live
-    ///         `(actorId, scope)`. An expired actor is treated as unregistered and reverts {ActorExpired}.
+    /// @notice Authenticates a raw digest using `auth = authenticator(20) ‖ data`, returning the live `actorId`.
+    ///         An expired actor is treated as unregistered and reverts {ActorExpired}. Read its scope with
+    ///         {getActorConfig}.
     function authenticateActor(address account, bytes32 hash, bytes calldata auth)
-        public
+        external
         view
-        returns (bytes32 actorId, uint8 scope)
+        returns (bytes32 actorId)
     {
-        if (auth.length < 20) revert InvalidAuthLength();
-        return _authenticate(account, hash, address(bytes20(auth[:20])), auth[20:]);
+        (actorId,) = _authenticate(account, hash, auth);
     }
 
     // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
@@ -554,11 +554,14 @@ contract Keystore {
         }
     }
 
-    function _authenticate(address account, bytes32 hash, address authenticator, bytes calldata data)
+    function _authenticate(address account, bytes32 hash, bytes calldata auth)
         private
         view
         returns (bytes32 actorId, uint8 scope)
     {
+        if (auth.length < 20) revert InvalidAuthLength();
+        address authenticator = address(bytes20(auth[:20]));
+        bytes calldata data = auth[20:];
         if (authenticator == address(0)) revert InvalidAuthenticator();
         if (authenticator == POLICY_AUTHENTICATOR) revert AuthenticationFailed();
         if (authenticator == K1_AUTHENTICATOR) {

@@ -57,13 +57,14 @@ contract DelegateAuthenticator is IAuthenticator {
         // Prevent recursive delegation (only 1 hop permitted).
         if (address(bytes20(nestedAuth[:20])) == address(this)) revert RecursiveDelegation();
 
-        uint8 nestedScope;
-        try KEYSTORE.authenticateActor(delegate, hash, nestedAuth) returns (bytes32, uint8 scope) {
-            nestedScope = scope;
+        bytes32 nestedActorId;
+        try KEYSTORE.authenticateActor(delegate, hash, nestedAuth) returns (bytes32 id) {
+            nestedActorId = id;
         } catch {
             revert InvalidNestedSignature();
         }
 
+        uint8 nestedScope = KEYSTORE.getActorConfig(delegate, nestedActorId).scope;
         if ((nestedScope & mask) != mask) revert InvalidNestedSignature();
 
         return delegateActorId(delegate, mask);
