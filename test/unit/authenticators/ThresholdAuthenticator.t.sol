@@ -101,7 +101,7 @@ contract ThresholdAuthenticatorTest is KeystoreTest {
 
         Keystore.InitialActor[] memory initActors = new Keystore.InitialActor[](1);
         initActors[0] =
-            Keystore.InitialActor({actorId: id0, authenticator: address(thresholdAuthenticator), scope: Scopes.ADMIN});
+            Keystore.InitialActor({actorId: id0, authenticator: address(thresholdAuthenticator), scope: Scopes.OWNER});
         address account = factory.createAccount(bytes32("multisig"), defaultAccountImplementation, initActors);
 
         ThresholdAuthenticator.Owner[] memory o1 = new ThresholdAuthenticator.Owner[](2);
@@ -118,7 +118,7 @@ contract ThresholdAuthenticatorTest is KeystoreTest {
         assertTrue(id0 != id1);
 
         Keystore.ActorUpdate[] memory updates = new Keystore.ActorUpdate[](2);
-        updates[0] = _authorizeUpdate(id1, address(thresholdAuthenticator), Scopes.ADMIN, 0);
+        updates[0] = _authorizeUpdate(id1, address(thresholdAuthenticator), Scopes.OWNER, 0);
         updates[1] = _revokeUpdate(id0);
 
         bytes32 batchDigest = keystore.changesDigest(account, Keystore.AccountChangeChannel.Local, 0, updates);

@@ -5,7 +5,7 @@ import {Keystore} from "../../../src/Keystore.sol";
 import {Scopes} from "../../../src/libraries/Scopes.sol";
 import {KeystoreTest} from "../../lib/KeystoreTest.sol";
 
-/// @notice Unit tests for flat {Keystore.ActorUpdate} semantics (authorize, revoke, ADMIN expiry invariant,
+/// @notice Unit tests for flat {Keystore.ActorUpdate} semantics (authorize, revoke, CONFIG expiry invariant,
 ///         zero-scope rejection, self-actor irreversible flag, and events).
 contract ApplyActorUpdateTest is KeystoreTest {
     bytes32 constant ACTOR_A = bytes32(uint256(0xA1));
@@ -42,16 +42,16 @@ contract ApplyActorUpdateTest is KeystoreTest {
         keystore.applySignedAccountChanges(account, s);
     }
 
-    /// @notice Normative invariant: ADMIN actors MUST have expiry == 0.
-    function test_authorize_revert_adminCannotExpire(uint256 pkSeed, uint48 expirySeed, uint8 extraBits) public {
+    /// @notice Normative invariant: CONFIG actors MUST have expiry == 0.
+    function test_authorize_revert_configCannotExpire(uint256 pkSeed, uint48 expirySeed, uint8 extraBits) public {
         uint256 pk = _boundK1Pk(pkSeed);
         (address account,) = _createK1Account(pk);
         uint48 expiry = uint48(bound(uint256(expirySeed), 1, uint256(type(uint48).max)));
-        uint8 scope = extraBits | Scopes.ADMIN;
+        uint8 scope = (extraBits & ~Scopes.POLICY) | Scopes.CONFIG;
 
         Keystore.SignedAccountChanges memory s =
             _localBatch(pk, account, _one(_authorizeUpdate(ACTOR_A, k1Authenticator, scope, expiry)));
-        vm.expectRevert(Keystore.AdminCannotExpire.selector);
+        vm.expectRevert(Keystore.ConfigCannotExpire.selector);
         keystore.applySignedAccountChanges(account, s);
     }
 
@@ -90,16 +90,16 @@ contract ApplyActorUpdateTest is KeystoreTest {
         assertEq(cfg.scope, Scopes.OPERATOR);
         assertEq(cfg.expiry, exp);
 
-        // Re-authorize with expiry == 0 (never expires) and SPONSOR scope.
-        _applyLocal(pk, account, _one(_authorizeUpdate(ACTOR_A, address(p256Authenticator), Scopes.SPONSOR, 0)));
+        // Re-authorize with expiry == 0 (never expires) and PAYER scope.
+        _applyLocal(pk, account, _one(_authorizeUpdate(ACTOR_A, address(p256Authenticator), Scopes.PAYER, 0)));
         cfg = keystore.getActorConfig(account, ACTOR_A);
         assertEq(cfg.authenticator, address(p256Authenticator));
-        assertEq(cfg.scope, Scopes.SPONSOR);
+        assertEq(cfg.scope, Scopes.PAYER);
         assertEq(cfg.expiry, 0);
     }
 
     /// @notice Touching selfActorId on a fresh EOA permanently sets FLAG_DEFAULT_EOA_REVOKED, even if re-authorized as
-    ///         ADMIN under K1_AUTHENTICATOR! Legacy EOA tx types remain retired forever on enshrined chains.
+    ///         OWNER under K1_AUTHENTICATOR! Legacy EOA tx types remain retired forever on enshrined chains.
     function test_selfActorUpdate_permanentlySetsDefaultEoaRevokedFlag(uint256 eoaSeed) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
@@ -107,17 +107,16 @@ contract ApplyActorUpdateTest is KeystoreTest {
 
         assertEq(keystore.getAccountState(eoa).flags, 0);
 
-        // Authorize selfId explicitly as ADMIN under K1_AUTHENTICATOR: permanently sets FLAG_DEFAULT_EOA_REVOKED.
-        _applyLocal(eoaPk, eoa, _one(_authorizeUpdate(selfId, k1Authenticator, Scopes.ADMIN, 0)));
+        // Authorize selfId explicitly as OWNER under K1_AUTHENTICATOR: permanently sets FLAG_DEFAULT_EOA_REVOKED.
+        _applyLocal(eoaPk, eoa, _one(_authorizeUpdate(selfId, k1Authenticator, Scopes.OWNER, 0)));
 
         Keystore.AccountState memory st = keystore.getAccountState(eoa);
         assertTrue((st.flags & keystore.FLAG_DEFAULT_EOA_REVOKED()) != 0);
-        assertTrue((st.flags & keystore.FLAG_INITIALIZED()) != 0);
 
         // Self key still authenticates via `_actors[selfId][eoa]`!
         Keystore.ActorConfig memory cfg = keystore.getActorConfig(eoa, selfId);
         assertEq(cfg.authenticator, k1Authenticator);
-        assertEq(cfg.scope, Scopes.ADMIN);
+        assertEq(cfg.scope, Scopes.OWNER);
     }
 
     /// @notice Authorize emits ActorAuthorized; revoke emits ActorRevoked (and revoking empty slot emits nothing).

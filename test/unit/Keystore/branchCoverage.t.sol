@@ -59,7 +59,7 @@ contract KeystoreBranchCoverageTest is KeystoreTest {
     function test_changesDigestForChain_matchesChangesDigest() public {
         (address account,) = _createK1Account(OWNER_PK);
         Keystore.ActorUpdate[] memory updates =
-            _one(_authorizeUpdate(bytes32(uint256(1)), k1Authenticator, Scopes.SPONSOR, 0));
+            _one(_authorizeUpdate(bytes32(uint256(1)), k1Authenticator, Scopes.PAYER, 0));
 
         assertEq(
             keystore.changesDigest(account, Keystore.AccountChangeChannel.Local, 0, updates),

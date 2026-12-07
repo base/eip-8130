@@ -118,7 +118,7 @@ contract AuthenticateTest is KeystoreTest {
         uint256 pk = _boundP256Pk(pkSeed);
 
         (address account,) = _createK1Account(ownerPk);
-        _authorizeActorWithScope(account, ownerPk, _p256ActorId(pk), address(p256Authenticator), Scopes.ADMIN);
+        _authorizeActorWithScope(account, ownerPk, _p256ActorId(pk), address(p256Authenticator), Scopes.OWNER);
 
         bytes memory auth = abi.encodePacked(address(webAuthnAuthenticator), _webauthnSignData(pk, hash));
         vm.expectRevert(Keystore.AuthenticatorMismatch.selector);
@@ -136,7 +136,7 @@ contract AuthenticateTest is KeystoreTest {
 
         (address account,) = _createK1Account(ownerPk);
         bytes32 actorId = bytes32(uint256(uint160(vm.addr(actorPk))));
-        _authorizeActorWithScope(account, ownerPk, actorId, k1Authenticator, Scopes.ADMIN);
+        _authorizeActorWithScope(account, ownerPk, actorId, k1Authenticator, Scopes.OWNER);
         _revokeActor(account, ownerPk, actorId);
 
         vm.expectRevert(Keystore.AuthenticatorMismatch.selector);
@@ -162,7 +162,7 @@ contract AuthenticateTest is KeystoreTest {
         address eoa = vm.addr(eoaPk);
         bytes32 selfActorId = bytes32(uint256(uint160(eoa)));
 
-        _authorizeActorWithScope(eoa, eoaPk, selfActorId, address(p256Authenticator), Scopes.ADMIN);
+        _authorizeActorWithScope(eoa, eoaPk, selfActorId, address(p256Authenticator), Scopes.OWNER);
 
         assertTrue((keystore.getAccountState(eoa).flags & keystore.FLAG_DEFAULT_EOA_REVOKED()) != 0);
         vm.expectRevert(Keystore.DefaultEoaRevoked.selector);
@@ -237,14 +237,14 @@ contract AuthenticateTest is KeystoreTest {
     //  HAPPY PATHS & TIMESTAMP-FREE EXPIRY RETURN
     // ══════════════════════════════════════════════
 
-    /// @notice A fresh EOA authenticates via implicit self as ADMIN with expiry 0.
+    /// @notice A fresh EOA authenticates via implicit self as OWNER with expiry 0.
     function test_authenticateActor_success_implicitEoaSelf(uint256 eoaSeed, bytes32 hash) public view {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
 
         (bytes32 actorId, uint8 scope, uint48 expiry) = keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
         assertEq(actorId, bytes32(uint256(uint160(eoa))));
-        assertEq(scope, Scopes.ADMIN);
+        assertEq(scope, Scopes.OWNER);
         assertEq(expiry, 0);
     }
 
@@ -293,7 +293,7 @@ contract AuthenticateTest is KeystoreTest {
     ) public {
         uint256 ownerPk = _boundK1Pk(ownerSeed);
         uint256 pk = _boundP256Pk(pkSeed);
-        uint8 scope = uint8(bound(uint256(scopeSeed), 1, 255));
+        uint8 scope = uint8(bound(uint256(scopeSeed), 1, 0x7f));
 
         (address account,) = _createK1Account(ownerPk);
         bytes32 pid = _p256ActorId(pk);
@@ -351,8 +351,8 @@ contract AuthenticateTest is KeystoreTest {
         bytes memory auth = _buildK1Auth(ownerPk, hash);
         (, uint8 scopeA,) = keystore.authenticateActor(accountA, hash, auth);
         (, uint8 scopeB,) = keystore.authenticateActor(accountB, hash, auth);
-        assertEq(scopeA, Scopes.ADMIN);
-        assertEq(scopeB, Scopes.ADMIN);
+        assertEq(scopeA, Scopes.OWNER);
+        assertEq(scopeB, Scopes.OWNER);
     }
 
     // ══════════════════════════════════════════════
@@ -367,12 +367,12 @@ contract AuthenticateTest is KeystoreTest {
             _wrapLocal(_buildK1Auth(ownerPk, keystore.replaySafeHash(account, block.chainid, hash)));
         (bytes32 id1, uint8 s1) = keystore.validateSignature(account, hash, localAuth);
         assertEq(id1, ownerId);
-        assertEq(s1, Scopes.ADMIN);
+        assertEq(s1, Scopes.OWNER);
 
         bytes memory mcAuth = _wrapMultichain(_buildK1Auth(ownerPk, keystore.replaySafeHash(account, 0, hash)));
         (bytes32 id2, uint8 s2) = keystore.validateSignature(account, hash, mcAuth);
         assertEq(id2, ownerId);
-        assertEq(s2, Scopes.ADMIN);
+        assertEq(s2, Scopes.OWNER);
     }
 
     function test_validateSignature_success_atExactExpiryBoundary(
@@ -424,7 +424,7 @@ contract AuthenticateTest is KeystoreTest {
 
         Keystore.ActorConfig memory selfCfg = keystore.getActorConfig(eoa, selfId);
         assertEq(selfCfg.authenticator, k1Authenticator);
-        assertEq(selfCfg.scope, Scopes.ADMIN);
+        assertEq(selfCfg.scope, Scopes.OWNER);
         assertEq(selfCfg.expiry, 0);
 
         assertFalse(_isActor(eoa, randomActorId));

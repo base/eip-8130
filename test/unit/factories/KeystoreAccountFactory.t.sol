@@ -12,7 +12,7 @@ contract KeystoreAccountFactoryTest is KeystoreTest {
     function _oneAdmin(address signer) internal view returns (Keystore.InitialActor[] memory actors) {
         actors = new Keystore.InitialActor[](1);
         actors[0] = Keystore.InitialActor({
-            actorId: bytes32(uint256(uint160(signer))), authenticator: k1Authenticator, scope: Scopes.ADMIN
+            actorId: bytes32(uint256(uint160(signer))), authenticator: k1Authenticator, scope: Scopes.OWNER
         });
     }
 
@@ -38,8 +38,8 @@ contract KeystoreAccountFactoryTest is KeystoreTest {
         Keystore.AccountState memory st = keystore.getAccountState(deployed);
         assertEq(st.localSequence, 0);
         assertEq(st.multichainSequence, 0);
-        assertEq(st.flags, keystore.FLAG_INITIALIZED() | keystore.FLAG_DEFAULT_EOA_REVOKED());
-        assertEq(keystore.getActorConfig(deployed, actors[0].actorId).scope, Scopes.ADMIN);
+        assertEq(st.flags, keystore.FLAG_DEFAULT_EOA_REVOKED());
+        assertEq(keystore.getActorConfig(deployed, actors[0].actorId).scope, Scopes.OWNER);
     }
 
     /// @notice Idempotent: calling createAccount again after deployment (or front-run) returns the same address cleanly.
@@ -101,9 +101,9 @@ contract KeystoreAccountFactoryTest is KeystoreTest {
     function test_revert_unsortedActors() public {
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](2);
         actors[0] =
-            Keystore.InitialActor({actorId: bytes32(uint256(2)), authenticator: k1Authenticator, scope: Scopes.ADMIN});
+            Keystore.InitialActor({actorId: bytes32(uint256(2)), authenticator: k1Authenticator, scope: Scopes.OWNER});
         actors[1] =
-            Keystore.InitialActor({actorId: bytes32(uint256(1)), authenticator: k1Authenticator, scope: Scopes.ADMIN});
+            Keystore.InitialActor({actorId: bytes32(uint256(1)), authenticator: k1Authenticator, scope: Scopes.OWNER});
 
         vm.expectRevert(KeystoreAccountFactory.ActorsNotSortedOrDuplicate.selector);
         factory.createAccount(bytes32(0), defaultAccountImplementation, actors);
@@ -112,7 +112,7 @@ contract KeystoreAccountFactoryTest is KeystoreTest {
     function test_revert_invalidAuthenticator() public {
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](1);
         actors[0] =
-            Keystore.InitialActor({actorId: bytes32(uint256(1)), authenticator: address(0), scope: Scopes.ADMIN});
+            Keystore.InitialActor({actorId: bytes32(uint256(1)), authenticator: address(0), scope: Scopes.OWNER});
 
         vm.expectRevert(KeystoreAccountFactory.InvalidAuthenticator.selector);
         factory.createAccount(bytes32(0), defaultAccountImplementation, actors);

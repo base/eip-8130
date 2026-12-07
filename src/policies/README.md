@@ -9,7 +9,7 @@ carries **zero signatures** (preserving rollup calldata compression and post-qua
 
 ## Flow
 
-1. **Off-chain `0x03` authorization (0 upfront transactions).** An `ADMIN` key signs a `SignedAccountChanges` batch
+1. **Off-chain `0x03` authorization (0 upfront transactions).** A `CONFIG` key signs a `SignedAccountChanges` batch
    authorizing `actorId = computePolicyActorId(caller, grant)` under `POLICY_AUTHENTICATOR` with `Scopes.POLICY` and
    optional `uint48 expiry`. Because `expiry` lives in `Keystore.ActorConfig.expiry` rather than `actorId`:
    - Expired policy actors are **protocol-prunable**.

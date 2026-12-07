@@ -65,7 +65,7 @@ contract KeystoreTest is Test {
         actorId = bytes32(uint256(uint160(signer)));
 
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](1);
-        actors[0] = Keystore.InitialActor({actorId: actorId, authenticator: k1Authenticator, scope: Scopes.ADMIN});
+        actors[0] = Keystore.InitialActor({actorId: actorId, authenticator: k1Authenticator, scope: Scopes.OWNER});
 
         account = factory.createAccount(salt, defaultAccountImplementation, actors);
     }
@@ -160,7 +160,7 @@ contract KeystoreTest is Test {
     // ── Convenience actor helpers ──
 
     function _authorizeActor(address account, uint256 pk, bytes32 actorId, address authenticator) internal {
-        _authorizeActorWithScope(account, pk, actorId, authenticator, Scopes.ADMIN);
+        _authorizeActorWithScope(account, pk, actorId, authenticator, Scopes.OWNER);
     }
 
     function _authorizeActorWithScope(address account, uint256 pk, bytes32 actorId, address authenticator, uint8 scope)

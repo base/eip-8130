@@ -117,13 +117,13 @@ contract DefaultAccountTest is KeystoreTest {
         DefaultAccount(payable(account)).executeBatch(_singleCall(address(target), value, data));
     }
 
-    /// @notice A SPONSOR-only k1 actor is NOT operational and cannot drive executeBatch.
+    /// @notice A PAYER-only k1 actor is NOT operational and cannot drive executeBatch.
     function test_executeBatch_revert_sponsorOnlyCaller(uint256 actorSeed) public {
         (address account,) = _createK1Account(ACTOR_PK);
         address actor = vm.addr(_boundK1Pk(actorSeed));
         vm.assume(actor != account && actor != vm.addr(ACTOR_PK));
 
-        _authorizeActorWithScope(account, ACTOR_PK, bytes32(uint256(uint160(actor))), k1Authenticator, Scopes.SPONSOR);
+        _authorizeActorWithScope(account, ACTOR_PK, bytes32(uint256(uint160(actor))), k1Authenticator, Scopes.PAYER);
 
         vm.prank(actor);
         vm.expectRevert(DefaultAccount.UnauthorizedCaller.selector);
@@ -183,18 +183,18 @@ contract DefaultAccountTest is KeystoreTest {
     //  ERC-1271 (isValidSignature)
     // ══════════════════════════════════════════════
 
-    function test_isValidSignature_acceptsAdminAndOperator_rejectsSponsorPolicyAndWrongKey(
+    function test_isValidSignature_acceptsOwnerAndOperator_rejectsPayerConfigAndWrongKey(
         uint256 ownerSeed,
         uint256 opSeed,
         uint256 sponsorSeed,
-        uint256 policyKeySeed,
+        uint256 configKeySeed,
         uint256 wrongSeed,
         bytes32 hash
     ) public {
         uint256 ownerPk = _boundK1Pk(ownerSeed);
         uint256 opPk = _boundK1Pk(opSeed);
         uint256 spPk = _boundK1Pk(sponsorSeed);
-        uint256 polPk = _boundK1Pk(policyKeySeed);
+        uint256 polPk = _boundK1Pk(configKeySeed);
         uint256 wrongPk = _boundK1Pk(wrongSeed);
         vm.assume(vm.addr(ownerPk) != vm.addr(opPk));
         vm.assume(vm.addr(ownerPk) != vm.addr(spPk));
@@ -212,10 +212,10 @@ contract DefaultAccountTest is KeystoreTest {
             account, ownerPk, bytes32(uint256(uint160(vm.addr(opPk)))), k1Authenticator, Scopes.OPERATOR
         );
         _authorizeActorWithScope(
-            account, ownerPk, bytes32(uint256(uint160(vm.addr(spPk)))), k1Authenticator, Scopes.SPONSOR
+            account, ownerPk, bytes32(uint256(uint160(vm.addr(spPk)))), k1Authenticator, Scopes.PAYER
         );
         _authorizeActorWithScope(
-            account, ownerPk, bytes32(uint256(uint160(vm.addr(polPk)))), k1Authenticator, Scopes.POLICY
+            account, ownerPk, bytes32(uint256(uint160(vm.addr(polPk)))), k1Authenticator, Scopes.CONFIG
         );
 
         bytes32 digest = keystore.replaySafeHash(account, block.chainid, hash);
@@ -313,7 +313,8 @@ contract DefaultAccountTest is KeystoreTest {
         assertEq(target.value(), 7);
     }
 
-    /// @notice Wrong authenticator or non-POLICY scope in Keystore is rejected by `executeByPolicy`.
+    /// @notice A non-policy actor at the grant's actorId is rejected by `executeByPolicy`, and mismatched
+    ///         policy authenticator / scope pairs cannot be written at all.
     function test_policyGrant_revert_wrongAuthenticatorOrScope() public {
         (address account,) = _createK1Account(ACTOR_PK);
         DefaultAccount acc = DefaultAccount(payable(account));
@@ -324,19 +325,25 @@ contract DefaultAccountTest is KeystoreTest {
         bytes32 actorId = acc.computePolicyActorId(caller, g);
         bytes memory cd = abi.encode(address(target), uint256(0), abi.encodeCall(MockTarget.setValue, (1)), false);
 
-        // Wrong authenticator (K1 instead of POLICY_AUTHENTICATOR).
-        _authorizeActorWithScope(account, ACTOR_PK, actorId, k1Authenticator, Scopes.POLICY);
+        // Wrong authenticator (K1 OPERATOR instead of a POLICY_AUTHENTICATOR record).
+        _authorizeActorWithScope(account, ACTOR_PK, actorId, k1Authenticator, Scopes.OPERATOR);
         assertFalse(acc.isPolicyAuthorized(caller, g));
         vm.prank(caller);
         vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyGrantNotAuthorized.selector, actorId));
         acc.executeByPolicy(g, cd);
 
-        // Correct POLICY_AUTHENTICATOR, wrong scope (SPONSOR instead of POLICY).
-        _authorizeActorWithScope(account, ACTOR_PK, actorId, keystore.POLICY_AUTHENTICATOR(), Scopes.SPONSOR);
-        assertFalse(acc.isPolicyAuthorized(caller, g));
-        vm.prank(caller);
-        vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyGrantNotAuthorized.selector, actorId));
-        acc.executeByPolicy(g, cd);
+        // POLICY scope under a non-policy authenticator, and a non-POLICY scope under POLICY_AUTHENTICATOR, are
+        // rejected at write time.
+        Keystore.SignedAccountChanges memory s =
+            _localBatch(ACTOR_PK, account, _one(_authorizeUpdate(actorId, k1Authenticator, Scopes.POLICY, 0)));
+        vm.expectRevert(Keystore.InvalidScope.selector);
+        keystore.applySignedAccountChanges(account, s);
+
+        s = _localBatch(
+            ACTOR_PK, account, _one(_authorizeUpdate(actorId, keystore.POLICY_AUTHENTICATOR(), Scopes.PAYER, 0))
+        );
+        vm.expectRevert(Keystore.InvalidScope.selector);
+        keystore.applySignedAccountChanges(account, s);
     }
 
     /// @notice `msg.sender` caller binding, Keystore expiry, target protection (self & KEYSTORE), and reentrancy guard.

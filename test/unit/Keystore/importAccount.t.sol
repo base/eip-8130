@@ -78,7 +78,7 @@ contract DelegatedImportWallet {
         actors[0] = Keystore.InitialActor({
             actorId: bytes32(uint256(uint160(address(this)))),
             authenticator: KEYSTORE.K1_AUTHENTICATOR(),
-            scope: Scopes.ADMIN
+            scope: Scopes.OWNER
         });
         if (msg.sender != address(KEYSTORE)) return (bytes32(0), actors);
         digest = KEYSTORE.computeImportDigest(address(this), actors);
@@ -173,7 +173,7 @@ contract ImportAccountTest is KeystoreTest {
     function _singleAdmin(address signer) internal view returns (Keystore.InitialActor[] memory actors) {
         actors = new Keystore.InitialActor[](1);
         actors[0] = Keystore.InitialActor({
-            actorId: bytes32(uint256(uint160(signer))), authenticator: k1Authenticator, scope: Scopes.ADMIN
+            actorId: bytes32(uint256(uint160(signer))), authenticator: k1Authenticator, scope: Scopes.OWNER
         });
     }
 
@@ -187,7 +187,7 @@ contract ImportAccountTest is KeystoreTest {
             actors[i] = Keystore.InitialActor({
                 actorId: bytes32(uint256(uint160(address(uint160(base + i))))),
                 authenticator: k1Authenticator,
-                scope: Scopes.ADMIN
+                scope: Scopes.OWNER
             });
         }
     }
@@ -199,7 +199,7 @@ contract ImportAccountTest is KeystoreTest {
 
     function _assertUnimported(address account) internal view {
         Keystore.AccountState memory st = keystore.getAccountState(account);
-        assertEq(st.flags & keystore.FLAG_INITIALIZED(), 0);
+        assertEq(st.flags, 0);
         assertEq(st.localSequence, 0);
         assertEq(st.multichainSequence, 0);
     }
@@ -231,7 +231,7 @@ contract ImportAccountTest is KeystoreTest {
         vm.assume(eoa != device);
 
         _applyMultichain(
-            eoaPk, eoa, _one(_authorizeUpdate(bytes32(uint256(uint160(device))), k1Authenticator, Scopes.ADMIN, 0))
+            eoaPk, eoa, _one(_authorizeUpdate(bytes32(uint256(uint160(device))), k1Authenticator, Scopes.OWNER, 0))
         );
 
         vm.expectRevert(Keystore.AlreadyInitialized.selector);
@@ -268,8 +268,8 @@ contract ImportAccountTest is KeystoreTest {
         bytes32 hi = idA < idB ? idB : idA;
 
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](2);
-        actors[0] = Keystore.InitialActor({actorId: hi, authenticator: k1Authenticator, scope: Scopes.ADMIN});
-        actors[1] = Keystore.InitialActor({actorId: lo, authenticator: k1Authenticator, scope: Scopes.ADMIN});
+        actors[0] = Keystore.InitialActor({actorId: hi, authenticator: k1Authenticator, scope: Scopes.OWNER});
+        actors[1] = Keystore.InitialActor({actorId: lo, authenticator: k1Authenticator, scope: Scopes.OWNER});
 
         ImportableWallet wallet = new ImportableWallet(keystore, vm.addr(1), actors);
         vm.expectRevert(Keystore.ActorsNotSortedOrDuplicate.selector);
@@ -289,7 +289,7 @@ contract ImportAccountTest is KeystoreTest {
     function test_importAccount_revert_zeroAuthenticator(bytes32 actorId) public {
         vm.assume(actorId != 0);
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](1);
-        actors[0] = Keystore.InitialActor({actorId: actorId, authenticator: address(0), scope: Scopes.ADMIN});
+        actors[0] = Keystore.InitialActor({actorId: actorId, authenticator: address(0), scope: Scopes.OWNER});
 
         ImportableWallet wallet = new ImportableWallet(keystore, vm.addr(1), actors);
         vm.expectRevert(Keystore.InvalidAuthenticator.selector);
@@ -337,7 +337,7 @@ contract ImportAccountTest is KeystoreTest {
         Keystore.AccountState memory st = keystore.getAccountState(address(wallet));
         assertEq(st.localSequence, 0);
         assertEq(st.multichainSequence, 0);
-        assertEq(st.flags, keystore.FLAG_INITIALIZED() | keystore.FLAG_DEFAULT_EOA_REVOKED());
+        assertEq(st.flags, keystore.FLAG_DEFAULT_EOA_REVOKED());
         assertTrue(_isActor(address(wallet), bytes32(uint256(uint160(owner)))));
         assertFalse(_isActor(address(wallet), bytes32(uint256(uint160(address(wallet))))));
     }
@@ -364,12 +364,12 @@ contract ImportAccountTest is KeystoreTest {
         Keystore.AccountState memory st = keystore.getAccountState(eoa);
         assertEq(st.localSequence, 0);
         assertEq(st.multichainSequence, 0);
-        assertEq(st.flags, keystore.FLAG_INITIALIZED() | keystore.FLAG_DEFAULT_EOA_REVOKED());
+        assertEq(st.flags, keystore.FLAG_DEFAULT_EOA_REVOKED());
 
         bytes32 selfId = bytes32(uint256(uint160(eoa)));
         Keystore.ActorConfig memory selfCfg = keystore.getActorConfig(eoa, selfId);
         assertEq(selfCfg.authenticator, k1Authenticator);
-        assertEq(selfCfg.scope, Scopes.ADMIN);
+        assertEq(selfCfg.scope, Scopes.OWNER);
     }
 
     function test_importAccount_success_multipleActors(uint256 countSeed, uint256 baseSeed) public {
@@ -386,7 +386,7 @@ contract ImportAccountTest is KeystoreTest {
         for (uint256 i; i < count; i++) {
             Keystore.ActorConfig memory cfg = keystore.getActorConfig(address(wallet), actors[i].actorId);
             assertEq(cfg.authenticator, k1Authenticator);
-            assertEq(cfg.scope, Scopes.ADMIN);
+            assertEq(cfg.scope, Scopes.OWNER);
             assertEq(cfg.expiry, 0);
         }
     }

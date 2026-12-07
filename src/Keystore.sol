@@ -22,8 +22,8 @@ contract Keystore {
     ///         packed actor-config layout: authenticator(20) ‖ expiry(6) ‖ scope(1) ‖ reserved(5) = 32 bytes.
     struct ActorConfig {
         address authenticator;
-        uint48 expiry; // Unix seconds; 0 = no expiry. MUST be 0 when (scope & Scopes.ADMIN) != 0.
-        uint8 scope; // Fail-closed grant bitmask (see {Scopes}); 0x00 is invalid on write.
+        uint48 expiry; // Unix seconds; 0 = no expiry. MUST be 0 when (scope & Scopes.CONFIG) != 0.
+        uint8 scope; // Fail-closed capability bitmask (see {Scopes}); 0x00 is invalid on write.
     }
 
     /// @notice Initial actor for constructor initialization and account import. Expiry is always 0.
@@ -36,8 +36,8 @@ contract Keystore {
     /// @notice A single actor mutation within a {SignedAccountChanges} batch.
     ///
     /// @dev `authenticator == address(0)` revokes `actorId` (requires `expiry == 0 && scope == 0`).
-    ///      `authenticator != address(0)` authorizes/upserts `actorId` (requires `scope != 0` and
-    ///      `!(Scopes.isAdmin(scope) && expiry != 0)`).
+    ///      `authenticator != address(0)` authorizes/upserts `actorId` (requires a valid scope for `authenticator`
+    ///      and `!(Scopes.isConfig(scope) && expiry != 0)`).
     struct ActorUpdate {
         bytes32 actorId;
         address authenticator;
@@ -58,17 +58,18 @@ contract Keystore {
         AccountChangeChannel channel;
         uint64 sequence;
         ActorUpdate[] updates;
-        bytes signature; // ADMIN: authenticator(20) || data
+        bytes signature; // CONFIG: authenticator(20) || data
     }
 
     /// @notice Per-account packed state: both monotonic change counters and account flags.
     ///
     /// @dev Packed into a single storage slot; layout is normative:
     ///      multichainSequence(8) ‖ localSequence(8) ‖ flags(1) ‖ reserved(15) = 32 bytes.
+    ///      An account has Keystore state (is "initialized") iff any field is non-zero.
     struct AccountState {
         uint64 multichainSequence; // 8 bytes – monotonic Multichain (chainId 0) counter
         uint64 localSequence; // 8 bytes – monotonic Local (block.chainid) counter
-        uint8 flags; // 1 byte  – bit 0: FLAG_DEFAULT_EOA_REVOKED, bit 1: FLAG_INITIALIZED
+        uint8 flags; // 1 byte  – bit 0: FLAG_DEFAULT_EOA_REVOKED; bits 1–7 reserved, MUST stay zero
         // 15 bytes reserved; MUST stay zero.
     }
 
@@ -121,7 +122,7 @@ contract Keystore {
     ///         (`0x8fFF0e9e56bC594C5452C9e355284b069a00b3Cd`, outside the EIP-1352 precompile range).
     ///         Valid to authorize in `_actors`, but always rejected in {_authenticate} so policy records can never
     ///         satisfy {authenticateActor}, {validateSignature}, transaction auth, or config changes.
-    address public constant POLICY_AUTHENTICATOR = address(uint160(uint256(keccak256("eip8130.authenticator.policy"))));
+    address public constant POLICY_AUTHENTICATOR = Scopes.POLICY_AUTHENTICATOR;
 
     /// @notice One-way AccountState.flags bit: disables the implicit EOA self-actor path and, on chains that
     ///         enshrine EIP-8130, permanently retires legacy transaction types (Types 0–4) and EIP-7702
@@ -129,10 +130,6 @@ contract Keystore {
     ///         Set on {initializeAccount}, {importAccount}, and any authorize/revoke touching the self-actorId.
     ///         Once set, this bit is never cleared.
     uint8 public constant FLAG_DEFAULT_EOA_REVOKED = 0x01;
-
-    /// @notice One-way AccountState.flags bit: marks the account as having Keystore state, preventing any
-    ///         subsequent {initializeAccount} or {importAccount}. Set on every Keystore write.
-    uint8 public constant FLAG_INITIALIZED = 0x02;
 
     /// @dev secp256k1 half-order (n/2) for EIP-2 low-s canonical signature enforcement.
     uint256 internal constant SECP256K1_HALF_ORDER = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
@@ -181,7 +178,7 @@ contract Keystore {
     /// @notice The account already has Keystore state and cannot be initialized or imported again.
     error AlreadyInitialized();
 
-    /// @notice The batch signer does not carry {Scopes.ADMIN}.
+    /// @notice The batch signer does not carry {Scopes.CONFIG}.
     error UnauthorizedAccountChange();
 
     /// @notice {IKeystoreImport.confirmKeystoreImport} reverted or returned a mismatched digest.
@@ -199,11 +196,12 @@ contract Keystore {
     /// @notice An update targeted the zero actorId.
     error InvalidActorId();
 
-    /// @notice An authorization carried a zero scope (scopes are fail-closed).
+    /// @notice An authorization carried a zero scope, or a policy scope / {POLICY_AUTHENTICATOR} mismatch
+    ///         (a policy record MUST be exactly {Scopes.POLICY} under {POLICY_AUTHENTICATOR}, and vice versa).
     error InvalidScope();
 
-    /// @notice An authorization set a non-zero expiry on an {Scopes.ADMIN} actor.
-    error AdminCannotExpire();
+    /// @notice An authorization set a non-zero expiry on a {Scopes.CONFIG} actor.
+    error ConfigCannotExpire();
 
     /// @notice A revocation (`authenticator == address(0)`) carried non-zero `expiry` or `scope`.
     error InvalidRevoke();
@@ -273,9 +271,10 @@ contract Keystore {
     ///      - `!_isInitialized(msg.sender)` enforces one-time initialization.
     ///      External factories MUST commit `initialActors` into their CREATE2 `initCode` (or salt) so the account
     ///      address cryptographically binds its bootstrap authority across every chain.
-    ///      Sets {FLAG_INITIALIZED} and {FLAG_DEFAULT_EOA_REVOKED}; all initial actors have `expiry == 0`.
+    ///      Sets {FLAG_DEFAULT_EOA_REVOKED}; all initial actors have `expiry == 0`.
     ///
-    /// @param initialActors Bootstrap actors, strictly ascending by `actorId`, each with non-zero authenticator and scope.
+    /// @param initialActors Bootstrap actors, strictly ascending by `actorId`, each with a non-zero authenticator and
+    ///        a valid scope for it.
     function initializeAccount(InitialActor[] calldata initialActors) external nonZeroAccount(msg.sender) {
         address account = msg.sender;
         if (account.code.length != 0) revert AlreadyDeployed();
@@ -284,7 +283,7 @@ contract Keystore {
 
         _validateInitialActors(initialActors);
 
-        _accountState[account].flags = FLAG_INITIALIZED | FLAG_DEFAULT_EOA_REVOKED;
+        _accountState[account].flags = FLAG_DEFAULT_EOA_REVOKED;
         _initializeActors(account, initialActors);
         emit AccountInitialized(account);
     }
@@ -294,12 +293,10 @@ contract Keystore {
     /// @dev Calls {IKeystoreImport.confirmKeystoreImport} via `STATICCALL` on `msg.sender`, validates the returned
     ///      actor set (failing with its specific validation error before digest mismatch), and installs it only
     ///      when `digest == computeImportDigest(msg.sender, actors)`.
-    ///      Sets {FLAG_INITIALIZED} and {FLAG_DEFAULT_EOA_REVOKED}; all imported actors have `expiry == 0`.
+    ///      Sets {FLAG_DEFAULT_EOA_REVOKED}; all imported actors have `expiry == 0`.
     function importAccount() external nonZeroAccount(msg.sender) {
         address account = msg.sender;
         if (_isInitialized(account)) revert AlreadyInitialized();
-
-        _accountState[account].flags = FLAG_INITIALIZED;
 
         (bool success, bytes memory result) =
             account.staticcall(abi.encodeCall(IKeystoreImport.confirmKeystoreImport, ()));
@@ -310,7 +307,7 @@ contract Keystore {
 
         if (digest != computeImportDigest(account, actors)) revert ImportNotConfirmed();
 
-        _accountState[account].flags = FLAG_INITIALIZED | FLAG_DEFAULT_EOA_REVOKED;
+        _accountState[account].flags = FLAG_DEFAULT_EOA_REVOKED;
         _initializeActors(account, actors);
         emit AccountImported(account);
     }
@@ -337,11 +334,11 @@ contract Keystore {
     // ACCOUNT CHANGES
     // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
 
-    /// @notice Applies an ordered, atomic batch of actor updates authenticated by an {Scopes.ADMIN} signature.
+    /// @notice Applies an ordered, atomic batch of actor updates authenticated by a {Scopes.CONFIG} signature.
     ///
     /// @dev Each batch rides either the {Local} (`block.chainid`) or {Multichain} (`chainId == 0`) sequenced channel.
-    ///      The selected counter advances and {FLAG_INITIALIZED} is set before applying updates; failed auth rolls
-    ///      everything back. Anyone may relay.
+    ///      The selected counter advances before applying updates (which also marks the account initialized);
+    ///      failed auth rolls everything back. Anyone may relay.
     ///
     ///      An already-expired authorization (`expiry != 0 && block.timestamp > expiry`) never reverts a sequenced
     ///      batch, so cross-chain catch-up never stalls: instead it clears any existing live actor at that `actorId`
@@ -367,11 +364,10 @@ contract Keystore {
         } else {
             st.multichainSequence = current + 1;
         }
-        st.flags |= FLAG_INITIALIZED;
 
         bytes32 digest = changesDigest(account, batch.channel, batch.sequence, batch.updates);
         (, uint8 scope, uint48 expiry) = authenticateActor(account, digest, batch.signature);
-        if (!Scopes.isAdmin(scope)) revert UnauthorizedAccountChange();
+        if (!Scopes.isConfig(scope)) revert UnauthorizedAccountChange();
         if (_isExpired(expiry)) revert ActorExpired();
 
         uint256 n = batch.updates.length;
@@ -465,7 +461,7 @@ contract Keystore {
     /// @notice Returns the live {ActorConfig} for `(account, actorId)`, or all-zero if unknown, revoked, or expired.
     function getActorConfig(address account, bytes32 actorId) external view returns (ActorConfig memory) {
         if (actorId == _selfActorId(account) && (_accountState[account].flags & FLAG_DEFAULT_EOA_REVOKED == 0)) {
-            return ActorConfig({authenticator: K1_AUTHENTICATOR, expiry: 0, scope: Scopes.ADMIN});
+            return ActorConfig({authenticator: K1_AUTHENTICATOR, expiry: 0, scope: Scopes.OWNER});
         }
         ActorConfig memory config = _actors[actorId][account];
         if (config.authenticator != address(0) && _isExpired(config.expiry)) {
@@ -483,8 +479,11 @@ contract Keystore {
     // INTERNAL FUNCTIONS
     // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
 
+    /// @dev Every Keystore write either sets {FLAG_DEFAULT_EOA_REVOKED} ({initializeAccount}, {importAccount}, any
+    ///      self-actor write) or advances a sequence ({applySignedAccountChanges}); neither is ever undone.
     function _isInitialized(address account) private view returns (bool) {
-        return (_accountState[account].flags & FLAG_INITIALIZED) != 0;
+        AccountState memory st = _accountState[account];
+        return st.flags != 0 || st.localSequence != 0 || st.multichainSequence != 0;
     }
 
     function _initializeActors(address account, InitialActor[] memory initialActors) private {
@@ -506,8 +505,8 @@ contract Keystore {
             return;
         }
 
-        if (u.scope == 0) revert InvalidScope();
-        if (Scopes.isAdmin(u.scope) && u.expiry != 0) revert AdminCannotExpire();
+        if (!Scopes.isValidFor(u.authenticator, u.scope)) revert InvalidScope();
+        if (Scopes.isConfig(u.scope) && u.expiry != 0) revert ConfigCannotExpire();
 
         // Already-expired sequenced grant: clear any existing actor at actorId without writing dead storage.
         if (_isExpired(u.expiry)) {
@@ -556,7 +555,7 @@ contract Keystore {
             InitialActor memory actor = initialActors[i];
             if (actor.actorId <= previousActorId) revert ActorsNotSortedOrDuplicate();
             if (actor.authenticator == address(0)) revert InvalidAuthenticator();
-            if (actor.scope == 0) revert InvalidScope();
+            if (!Scopes.isValidFor(actor.authenticator, actor.scope)) revert InvalidScope();
             previousActorId = actor.actorId;
         }
     }
@@ -589,7 +588,7 @@ contract Keystore {
         if (recovered == address(0)) revert InvalidSignature();
 
         if (recovered == account && (_accountState[account].flags & FLAG_DEFAULT_EOA_REVOKED == 0)) {
-            return (_selfActorId(account), Scopes.ADMIN, 0);
+            return (_selfActorId(account), Scopes.OWNER, 0);
         }
 
         actorId = ActorId.fromAddress(recovered);

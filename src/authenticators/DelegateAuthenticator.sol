@@ -4,35 +4,34 @@ pragma solidity 0.8.36;
 import {Keystore} from "../Keystore.sol";
 import {IAuthenticator} from "../interfaces/IAuthenticator.sol";
 import {ActorId} from "../libraries/ActorId.sol";
-import {Scopes} from "../libraries/Scopes.sol";
 
 /// @notice Delegates authentication to another account's actor configuration; a single hop only.
 ///
-///         The returned actorId encodes WHICH CLASS of the delegate account's actors signed, so the registering
-///         account chooses the class it trusts simply by which actorId it authorizes:
-///           - `ActorId.fromAddress(delegate)`   — the nested signer holds {Scopes.ADMIN} on `delegate`.
-///           - {operatorActorId}`(delegate)`     — the nested signer is a non-admin {Scopes.OPERATOR} on `delegate`.
-///         An account that wants both classes to act for it registers both actorIds. {Scopes.SPONSOR}-only or
-///         unknown scopes do not authenticate.
+///         The returned actorId encodes the delegate account AND the capability mask the nested signer was required
+///         to hold on it: `mask(1) ‖ 11 zero bytes ‖ delegate(20)`. The registering account chooses which class of
+///         the delegate's actors it trusts simply by which {delegateActorId} it authorizes, and grants that actorId
+///         whatever scope it wants. E.g. `delegateActorId(B, Scopes.OPERATOR)` accepts any live OPERATOR on B, while
+///         `delegateActorId(B, Scopes.OWNER)` accepts only signers holding every key capability on B.
 ///
-///         Data layout: delegate_address (20) || nested_authenticator (20) || nested_data
+///         Because `mask != 0`, delegate actorIds never collide with right-aligned k1 actorIds.
+///
+///         Data layout: delegate_address (20) || mask (1) || nested_authenticator (20) || nested_data
 ///
 /// @author Coinbase
 contract DelegateAuthenticator is IAuthenticator {
     /// @notice The Keystore system contract used to validate the nested (delegate) signature.
     Keystore public immutable KEYSTORE;
 
-    /// @notice Class tag OR'd into the high bytes of the delegate address to form the OPERATOR-class actorId:
-    ///         `0x10 ‖ 11 zero bytes ‖ delegate`.
-    bytes32 public constant OPERATOR_CLASS_TAG = 0x1000000000000000000000000000000000000000000000000000000000000000;
-
-    /// @notice The auth data is shorter than the 40-byte delegate + nested-authenticator prefix.
+    /// @notice The auth data is shorter than the 41-byte delegate + mask + nested-authenticator prefix.
     error InvalidDataLength();
+
+    /// @notice The capability mask was zero.
+    error InvalidMask();
 
     /// @notice The nested authenticator points back to this contract; only one delegation hop is permitted.
     error RecursiveDelegation();
 
-    /// @notice The nested signer failed authentication, expired, or holds neither ADMIN nor OPERATOR on `delegate`.
+    /// @notice The nested signer failed authentication, expired, or lacks a capability in `mask` on `delegate`.
     error InvalidNestedSignature();
 
     /// @notice Deploys the authenticator bound to a Keystore instance.
@@ -44,18 +43,19 @@ contract DelegateAuthenticator is IAuthenticator {
     /// @notice Authenticates by delegating to another account's actor configuration; only one hop is permitted.
     ///
     /// @param hash The digest being authenticated.
-    /// @param data delegate address (20) then the nested auth blob (nested authenticator address then its data).
+    /// @param data delegate address (20), capability mask (1), then the nested auth blob (nested authenticator
+    ///        address then its data).
     ///
-    /// @return actorId `ActorId.fromAddress(delegate)` for an ADMIN nested signer, or
-    ///         {operatorActorId}`(delegate)` for a non-admin OPERATOR nested signer.
+    /// @return actorId {delegateActorId}`(delegate, mask)` when the nested signer holds every capability in `mask`.
     function authenticate(bytes32 hash, bytes calldata data) external view returns (bytes32 actorId) {
-        if (data.length < 40) revert InvalidDataLength();
+        if (data.length < 41) revert InvalidDataLength();
         address delegate = address(bytes20(data[:20]));
-        bytes calldata nestedAuth = data[20:];
+        uint8 mask = uint8(data[20]);
+        if (mask == 0) revert InvalidMask();
+        bytes calldata nestedAuth = data[21:];
 
         // Prevent recursive delegation (only 1 hop permitted).
-        address nestedAuthenticator = address(bytes20(nestedAuth[:20]));
-        if (nestedAuthenticator == address(this)) revert RecursiveDelegation();
+        if (address(bytes20(nestedAuth[:20])) == address(this)) revert RecursiveDelegation();
 
         uint8 nestedScope;
         uint48 nestedExpiry;
@@ -67,14 +67,13 @@ contract DelegateAuthenticator is IAuthenticator {
         }
 
         if (nestedExpiry != 0 && block.timestamp > nestedExpiry) revert InvalidNestedSignature();
+        if ((nestedScope & mask) != mask) revert InvalidNestedSignature();
 
-        if (Scopes.isAdmin(nestedScope)) return ActorId.fromAddress(delegate);
-        if (Scopes.isOperator(nestedScope)) return operatorActorId(delegate);
-        revert InvalidNestedSignature();
+        return delegateActorId(delegate, mask);
     }
 
-    /// @notice The OPERATOR-class actorId for `delegate`: {OPERATOR_CLASS_TAG} ‖ `delegate`.
-    function operatorActorId(address delegate) public pure returns (bytes32) {
-        return OPERATOR_CLASS_TAG | ActorId.fromAddress(delegate);
+    /// @notice The actorId for `delegate`'s actors holding every capability in `mask`: `mask ‖ 0(11) ‖ delegate`.
+    function delegateActorId(address delegate, uint8 mask) public pure returns (bytes32) {
+        return bytes32(uint256(mask) << 248) | ActorId.fromAddress(delegate);
     }
 }

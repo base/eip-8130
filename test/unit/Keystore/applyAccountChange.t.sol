@@ -19,7 +19,7 @@ contract AccountChangeChannelTest is KeystoreTest {
         return uint48(block.timestamp + delta);
     }
 
-    /// @notice Both Local and Multichain channels start cleanly at 0 on newly initialized accounts (FLAG_INITIALIZED
+    /// @notice Both Local and Multichain channels start cleanly at 0 on newly initialized accounts (initialization
     ///         tracks initialization without shifting localSequence to 1).
     function test_sequencesStartAtZeroAfterInit(uint256 pkSeed) public {
         uint256 pk = _boundK1Pk(pkSeed);
@@ -28,7 +28,7 @@ contract AccountChangeChannelTest is KeystoreTest {
         Keystore.AccountState memory st = keystore.getAccountState(account);
         assertEq(st.localSequence, 0);
         assertEq(st.multichainSequence, 0);
-        assertEq(st.flags, keystore.FLAG_INITIALIZED() | keystore.FLAG_DEFAULT_EOA_REVOKED());
+        assertEq(st.flags, keystore.FLAG_DEFAULT_EOA_REVOKED());
     }
 
     /// @notice Local channel increments only localSequence; Multichain channel increments only multichainSequence.
@@ -40,12 +40,12 @@ contract AccountChangeChannelTest is KeystoreTest {
         assertEq(_localSeq(account), 1);
         assertEq(_multichainSeq(account), 0);
 
-        _applyMultichain(pk, account, _one(_authorizeUpdate(ACTOR_B, k1Authenticator, Scopes.SPONSOR, _future(1 days))));
+        _applyMultichain(pk, account, _one(_authorizeUpdate(ACTOR_B, k1Authenticator, Scopes.PAYER, _future(1 days))));
         assertEq(_localSeq(account), 1);
         assertEq(_multichainSeq(account), 1);
     }
 
-    /// @notice First signed write on a fresh EOA sets FLAG_INITIALIZED (closing importAccount) while leaving
+    /// @notice First signed write on a fresh EOA advances a sequence (closing importAccount) while leaving
     ///         FLAG_DEFAULT_EOA_REVOKED unset unless selfActorId was touched.
     function test_firstSignedWriteOnEoa_setsInitializedFlagAndBlocksImport(uint256 eoaSeed) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
@@ -56,7 +56,7 @@ contract AccountChangeChannelTest is KeystoreTest {
         Keystore.AccountState memory st = keystore.getAccountState(eoa);
         assertEq(st.multichainSequence, 1);
         assertEq(st.localSequence, 0);
-        assertEq(st.flags, keystore.FLAG_INITIALIZED()); // DEFAULT_EOA_REVOKED still unset!
+        assertEq(st.flags, 0); // DEFAULT_EOA_REVOKED still unset; the advanced sequence alone marks it initialized
 
         vm.expectRevert(Keystore.AlreadyInitialized.selector);
         vm.prank(eoa);
@@ -87,7 +87,7 @@ contract AccountChangeChannelTest is KeystoreTest {
         keystore.applySignedAccountChanges(account, batch);
     }
 
-    /// @notice Only ADMIN signers may apply account changes; OPERATOR and SPONSOR revert UnauthorizedAccountChange.
+    /// @notice Only CONFIG signers may apply account changes; OPERATOR and PAYER revert UnauthorizedAccountChange.
     function test_nonAdminSigner_revertsUnauthorizedAccountChange(
         uint256 ownerSeed,
         uint256 opSeed,
@@ -105,7 +105,7 @@ contract AccountChangeChannelTest is KeystoreTest {
             account, ownerPk, bytes32(uint256(uint160(vm.addr(opPk)))), k1Authenticator, Scopes.OPERATOR
         );
         _authorizeActorWithScope(
-            account, ownerPk, bytes32(uint256(uint160(vm.addr(sponsorPk)))), k1Authenticator, Scopes.SPONSOR
+            account, ownerPk, bytes32(uint256(uint160(vm.addr(sponsorPk)))), k1Authenticator, Scopes.PAYER
         );
 
         Keystore.SignedAccountChanges memory opBatch =
@@ -157,7 +157,7 @@ contract AccountChangeChannelTest is KeystoreTest {
         bytes32 newId = bytes32(uint256(uint160(vm.addr(newPk))));
 
         Keystore.ActorUpdate[] memory updates = new Keystore.ActorUpdate[](2);
-        updates[0] = _authorizeUpdate(newId, k1Authenticator, Scopes.ADMIN, 0);
+        updates[0] = _authorizeUpdate(newId, k1Authenticator, Scopes.OWNER, 0);
         updates[1] = _revokeUpdate(oldId);
 
         _applyLocal(oldPk, account, updates);
@@ -166,7 +166,7 @@ contract AccountChangeChannelTest is KeystoreTest {
         assertTrue(_isActor(account, newId));
 
         // New admin can now authorize further actors; old admin cannot.
-        _applyLocal(newPk, account, _one(_authorizeUpdate(ACTOR_A, k1Authenticator, Scopes.SPONSOR, 0)));
+        _applyLocal(newPk, account, _one(_authorizeUpdate(ACTOR_A, k1Authenticator, Scopes.PAYER, 0)));
         assertTrue(_isActor(account, ACTOR_A));
     }
 

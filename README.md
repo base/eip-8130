@@ -15,7 +15,7 @@ EIP-8130 defines the **Keystore**, an onchain account configuration contract (en
 | Contract | Role | Description |
 |----------|------|-------------|
 | `Keystore` | System / Precompile | Minimal actor & policy authority store (`initializeAccount`, `importAccount`, `applySignedAccountChanges`, `authenticateActor`, `validateSignature`, `getActorConfig`, `getAccountState`). 1 slot per actor, protocol-prunable expiry, no built-in factory, no lock, no epochs |
-| `Scopes` | Library | Fail-closed `uint8` grant bitmask: `ADMIN (0x01, expiry == 0)`, `OPERATOR (0x02)`, `SPONSOR (0x04)`, `POLICY (0x08)` |
+| `Scopes` | Library | Fail-closed `uint8` capability bitmask (no bit implies another): `CONFIG (0x01, expiry == 0)`, `OPERATOR (0x02)`, `PAYER (0x04)`, `POLICY (0x80, policy records only)`; `OWNER = 0x07` for the implicit EOA self-actor |
 
 ### Canonical Authenticators
 
@@ -24,7 +24,7 @@ EIP-8130 defines the **Keystore**, an onchain account configuration contract (en
 | `K1_AUTHENTICATOR` (built in, `address(1)`) | secp256k1 (ECDSA, EIP-2 low-s) |
 | `P256Authenticator` | secp256r1 / P-256 (raw) |
 | `WebAuthnAuthenticator` | secp256r1 / P-256 (WebAuthn / FIDO2) |
-| `DelegateAuthenticator` | 1-hop account delegation (`ActorId.fromAddress(B)` for B's `ADMIN`, `operatorActorId(B)` for B's non-admin `OPERATOR`) |
+| `DelegateAuthenticator` | 1-hop account delegation: `delegateActorId(B, mask) = mask ‖ 0(11) ‖ B`, satisfied by any live actor on B holding every capability in `mask` |
 | `ThresholdAuthenticator` | Weighted M-of-N multisig (1–48 weighted owners, threshold 1–255, ≤8 approvals, mixing canonical leaf authenticators) |
 
 ### Suggested Implementations (Optional)

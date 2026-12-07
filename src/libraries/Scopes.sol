@@ -1,51 +1,60 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.36;
 
-/// @notice Canonical EIP-8130 actor scope grants (fail-closed uint8 bitmask).
+/// @notice Canonical EIP-8130 actor scope grants (fail-closed uint8 capability bitmask).
 ///
-/// @dev `0x00` grants nothing and is rejected on write. Every non-zero bit is a pure grant; unknown reserved bits
-///      (bits 4–7) are stored verbatim and grant no authority until recognized by a consumer.
+/// @dev Every bit is an independent capability; no bit implies another. `0x00` grants nothing and is rejected on
+///      write. Bits 0–2 are key capabilities checked on protocol paths, bits 3–6 are reserved for future key
+///      capabilities (stored verbatim, granting nothing until recognized), and bit 7 marks a policy record.
 library Scopes {
-    /// @notice Administrative authority: config changes (`applySignedAccountChanges`), code delegation, transaction
-    ///         origination, gas payment (self and sponsor), and ERC-1271 signing.
-    ///         Normative invariant: any actor carrying `ADMIN` MUST have `expiry == 0`.
-    uint8 internal constant ADMIN = 0x01;
+    /// @notice Configuration authority: Keystore account changes (`applySignedAccountChanges` / `0x03`) and code
+    ///         delegation. Normative invariant: any actor carrying `CONFIG` MUST have `expiry == 0`.
+    uint8 internal constant CONFIG = 0x01;
 
-    /// @notice Operational authority: transaction origination, gas payment (self and sponsor), and ERC-1271 signing.
-    ///         Cannot perform config changes or code delegation. May carry an expiry.
+    /// @notice Operational authority: transaction origination (`sender_auth`) and account-level signing
+    ///         ([ERC-1271] / {Keystore.validateSignature}). May carry an expiry.
     uint8 internal constant OPERATOR = 0x02;
 
-    /// @notice Gas-sponsorship authority: may authorize `payer_auth` ONLY when sponsoring another sender
-    ///         (`payer != sender`). Cannot originate transactions, sign ERC-1271, or perform config changes.
-    ///         May carry an expiry.
-    uint8 internal constant SPONSOR = 0x04;
+    /// @notice Gas-payment authority: authorizes paying gas from the account, both for its own transactions
+    ///         (self-pay) and as a sponsor of another sender. May carry an expiry.
+    uint8 internal constant PAYER = 0x04;
 
-    /// @notice Execution-time policy grant authority: marks a {Keystore.POLICY_AUTHENTICATOR} record as an active
-    ///         account policy binding checked during contract execution (e.g. {DefaultAccount.executeByPolicy}).
-    ///         Grants no transaction origination, gas payment, ERC-1271 signing, or config-change authority.
-    ///         May carry an expiry (protocol-prunable once expired).
-    uint8 internal constant POLICY = 0x08;
+    /// @notice Policy record marker. Valid only as exactly `POLICY` and only with {Keystore.POLICY_AUTHENTICATOR}
+    ///         (and vice versa). Grants no key capability; checked during contract execution
+    ///         (e.g. {DefaultAccount.executeByPolicy}). May carry an expiry.
+    uint8 internal constant POLICY = 0x80;
 
-    // 0x10..0x80 (bits 4–7) are spare, reserved for future pure grants.
+    /// @notice Every key capability. The implicit EOA self-actor resolves to `OWNER`.
+    uint8 internal constant OWNER = CONFIG | OPERATOR | PAYER;
 
-    /// @notice Whether `scope` grants administrative authority.
-    function isAdmin(uint8 scope) internal pure returns (bool) {
-        return (scope & ADMIN) != 0;
+    /// @notice Non-signing sentinel authenticator for policy records (re-exported as
+    ///         {Keystore.POLICY_AUTHENTICATOR}).
+    address internal constant POLICY_AUTHENTICATOR =
+        address(uint160(uint256(keccak256("eip8130.authenticator.policy"))));
+
+    /// @notice Whether `scope` may be written for an actor under `authenticator`: a policy record is exactly
+    ///         {POLICY} under {POLICY_AUTHENTICATOR}; every other actor carries a non-zero scope without the policy bit.
+    function isValidFor(address authenticator, uint8 scope) internal pure returns (bool) {
+        return authenticator == POLICY_AUTHENTICATOR ? scope == POLICY : scope != 0 && (scope & POLICY) == 0;
     }
 
-    /// @notice Whether `scope` grants operational authority (originating transactions, self-pay, sponsoring,
-    ///         and ERC-1271 signing).
+    /// @notice Whether `scope` grants configuration authority.
+    function isConfig(uint8 scope) internal pure returns (bool) {
+        return (scope & CONFIG) != 0;
+    }
+
+    /// @notice Whether `scope` grants operational authority (transaction origination and ERC-1271 signing).
     function isOperator(uint8 scope) internal pure returns (bool) {
-        return (scope & (ADMIN | OPERATOR)) != 0;
+        return (scope & OPERATOR) != 0;
     }
 
-    /// @notice Whether `scope` grants third-party gas sponsorship authority (`payer != sender`).
-    function isSponsor(uint8 scope) internal pure returns (bool) {
-        return (scope & (ADMIN | OPERATOR | SPONSOR)) != 0;
+    /// @notice Whether `scope` grants gas-payment authority (self-pay and sponsorship).
+    function isPayer(uint8 scope) internal pure returns (bool) {
+        return (scope & PAYER) != 0;
     }
 
-    /// @notice Whether `scope` grants execution-time policy authority.
+    /// @notice Whether `scope` is a policy record.
     function isPolicy(uint8 scope) internal pure returns (bool) {
-        return (scope & POLICY) != 0;
+        return scope == POLICY;
     }
 }
