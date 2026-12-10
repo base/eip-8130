@@ -81,4 +81,24 @@ contract KeystoreBranchCoverageTest is KeystoreTest {
         assertTrue(bChanges >= 0x80 && bChanges <= 0xbf, "SIGNED_ACCOUNT_CHANGES_TYPEHASH out of 0x80..0xbf");
         assertTrue(bMsg >= 0x80 && bMsg <= 0xbf, "SIGNED_MESSAGE_TYPEHASH out of 0x80..0xbf");
     }
+
+    /// @notice Normative word layouts: an actor word decodes as authenticator (bits 0..159), expiry (160..207),
+    ///         scope (208..215); an account-state word keeps bits 160..207 zero, so it never decodes as expiring.
+    function test_storageWordLayouts(uint64 localSeq, uint64 multichainSeq, address auth, uint48 expiry, uint8 scope)
+        public
+    {
+        vm.assume(auth != address(0) && expiry > block.timestamp);
+        (address account,) = _createK1Account(OWNER_PK);
+        _forceLocalSequence(account, localSeq);
+        _forceMultichainSequence(account, multichainSeq);
+        uint64 seq = _localSeq(account);
+        vm.assume(seq < type(uint64).max);
+
+        bytes32 actorId = bytes32(uint256(0xA1));
+        _applyLocal(OWNER_PK, account, _one(_authorizeUpdate(actorId, auth, scope, expiry)));
+
+        assertEq(vm.load(address(keystore), _actorSlot(actorId, account)), _actorWord(auth, expiry, scope));
+        uint256 state = uint256(vm.load(address(keystore), _accountStateSlot(account)));
+        assertEq((state >> 160) & type(uint48).max, 0);
+    }
 }

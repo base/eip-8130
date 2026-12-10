@@ -2,7 +2,6 @@
 pragma solidity 0.8.36;
 
 import {Keystore} from "../Keystore.sol";
-import {Scopes} from "../libraries/Scopes.sol";
 
 /// @notice Ephemeral CREATE2 initializer deployed by {KeystoreAccountFactory}.
 ///         Runs as the new account address (`code.length == 0`, `address(this) != tx.origin`), initializes the
@@ -52,9 +51,6 @@ contract KeystoreAccountFactory {
 
     /// @notice An initial actor specified `address(0)` as authenticator.
     error InvalidAuthenticator();
-
-    /// @notice An initial actor specified a zero scope.
-    error InvalidScope();
 
     /// @notice CREATE2 failed to deploy the proxy at the predicted address.
     error DeploymentFailed();
@@ -120,7 +116,6 @@ contract KeystoreAccountFactory {
             Keystore.InitialActor calldata actor = initialActors[i];
             if (actor.actorId <= previousActorId) revert ActorsNotSortedOrDuplicate();
             if (actor.authenticator == address(0)) revert InvalidAuthenticator();
-            if (!Scopes.isValid(actor.scope)) revert InvalidScope();
             previousActorId = actor.actorId;
         }
     }

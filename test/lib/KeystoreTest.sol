@@ -48,14 +48,18 @@ contract KeystoreTest is Test {
         return keystore.getActorConfig(account, actorId).authenticator != address(0);
     }
 
-    // ── Policy grant helper (installed by the account itself) ──
+    // ── Policy grant helper (a zero-scope Keystore actor signed by the account's owner key) ──
+
+    /// @dev Owner key of each account created through {_createK1AccountWithSalt}.
+    mapping(address account => uint256 pk) internal _ownerPk;
 
     function _installGrant(address account, address caller, DefaultAccount.PolicyGrant memory grant, uint48 expiry)
         internal
         returns (bytes32 grantId)
     {
-        vm.prank(account);
-        grantId = DefaultAccount(payable(account)).installGrant(caller, grant, expiry);
+        Keystore.ActorUpdate memory u = DefaultAccount(payable(account)).grantActorUpdate(caller, grant, expiry);
+        _applyLocal(_ownerPk[account], account, _one(u));
+        grantId = u.actorId;
     }
 
     // ── Bytecode helpers ──
@@ -75,9 +79,11 @@ contract KeystoreTest is Test {
         actorId = bytes32(uint256(uint160(signer)));
 
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](1);
-        actors[0] = Keystore.InitialActor({actorId: actorId, authenticator: k1Authenticator, scope: Scopes.OWNER});
+        actors[0] =
+            Keystore.InitialActor({actorId: actorId, authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER});
 
         account = factory.createAccount(salt, defaultAccountImplementation, actors);
+        _ownerPk[account] = pk;
     }
 
     // ── K1 signature helpers ──
@@ -203,6 +209,15 @@ contract KeystoreTest is Test {
 
     function _accountStateSlot(address account) internal pure returns (bytes32) {
         return keccak256(abi.encode(account, uint256(1)));
+    }
+
+    function _actorSlot(bytes32 actorId, address account) internal pure returns (bytes32) {
+        return keccak256(abi.encode(account, keccak256(abi.encode(actorId, uint256(0)))));
+    }
+
+    /// @dev Stored ActorConfig word: authenticator (bits 0..159) | expiry (bits 160..207) | scope (bits 208..215).
+    function _actorWord(address authenticator, uint48 expiry, uint8 scope) internal pure returns (bytes32) {
+        return bytes32(uint256(uint160(authenticator)) | (uint256(expiry) << 160) | (uint256(scope) << 208));
     }
 
     function _forceLocalSequence(address account, uint64 seq) internal {

@@ -22,22 +22,22 @@ contract Keystore {
     ///         packed actor-config layout: authenticator(20) ‖ expiry(6) ‖ scope(1) ‖ reserved(5) = 32 bytes.
     struct ActorConfig {
         address authenticator;
-        uint48 expiry; // Unix seconds; 0 = no expiry. MUST be 0 when (scope & Scopes.CONFIG) != 0.
-        uint8 scope; // Fail-closed capability bitmask (see {Scopes}); 0x00 is invalid on write.
+        uint48 expiry; // Unix seconds; 0 = no expiry.
+        uint8 scope; // Fail-closed capability bitmask (see {Scopes}); 0x00 grants no protocol capability.
     }
 
-    /// @notice Initial actor for constructor initialization and account import. Expiry is always 0.
+    /// @notice Initial actor for constructor initialization and account import.
     struct InitialActor {
         bytes32 actorId;
         address authenticator;
+        uint48 expiry;
         uint8 scope;
     }
 
     /// @notice A single actor mutation within a {SignedAccountChanges} batch.
     ///
     /// @dev `authenticator == address(0)` revokes `actorId` (requires `expiry == 0 && scope == 0`).
-    ///      `authenticator != address(0)` authorizes/upserts `actorId` (requires a non-zero scope and
-    ///      `!(Scopes.isConfig(scope) && expiry != 0)`).
+    ///      `authenticator != address(0)` authorizes/upserts `actorId` with any `expiry` and `scope`.
     struct ActorUpdate {
         bytes32 actorId;
         address authenticator;
@@ -87,15 +87,15 @@ contract Keystore {
     // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
 
     /// @notice Typehash binding an {importAccount} confirmation to its accountId and returned actor set.
-    /// @dev NOT EIP-712 compliant, to mitigate eth_signTypedData phishing. First byte 0xaf (RLP string prefix).
+    /// @dev NOT EIP-712 compliant, to mitigate eth_signTypedData phishing. First byte 0xa7 (RLP string prefix).
     bytes32 public constant ACTOR_INITIALIZATION_TYPEHASH = keccak256(
-        "ActorInitialization(bytes32 accountId,InitialActor[] initialActors)"
-        "InitialActor(bytes32 actorId,address authenticator,uint8 scope)"
+        "KeystoreInitialization(bytes32 accountId,InitialActor[] initialActors)"
+        "InitialActor(bytes32 actorId,address authenticator,uint48 expiry,uint8 scope)"
     );
 
     /// @notice Typehash used to structurally hash each {InitialActor} within an import digest.
     bytes32 public constant INITIAL_ACTOR_TYPEHASH =
-        keccak256("InitialActor(bytes32 actorId,address authenticator,uint8 scope)");
+        keccak256("InitialActor(bytes32 actorId,address authenticator,uint48 expiry,uint8 scope)");
 
     /// @notice Typehash binding a {SignedAccountChanges} batch to its account, chainId, sequence, and updates.
     /// @dev NOT EIP-712 compliant, to mitigate eth_signTypedData phishing. First byte 0xa8 (RLP string prefix,
@@ -190,12 +190,6 @@ contract Keystore {
     /// @notice An update targeted the zero actorId.
     error InvalidActorId();
 
-    /// @notice An authorization carried a zero scope.
-    error InvalidScope();
-
-    /// @notice An authorization set a non-zero expiry on a {Scopes.CONFIG} actor.
-    error ConfigCannotExpire();
-
     /// @notice A revocation (`authenticator == address(0)`) carried non-zero `expiry` or `scope`.
     error InvalidRevoke();
 
@@ -264,10 +258,9 @@ contract Keystore {
     ///      - `!_isInitialized(msg.sender)` enforces one-time initialization.
     ///      External factories MUST commit `initialActors` into their CREATE2 `initCode` (or salt) so the account
     ///      address cryptographically binds its bootstrap authority across every chain.
-    ///      Sets {FLAG_DEFAULT_EOA_REVOKED}; all initial actors have `expiry == 0`.
+    ///      Sets {FLAG_DEFAULT_EOA_REVOKED}. Initial actors already expired at initialization are not written.
     ///
-    /// @param initialActors Bootstrap actors, strictly ascending by `actorId`, each with a non-zero authenticator and
-    ///        a non-zero scope.
+    /// @param initialActors Bootstrap actors, strictly ascending by `actorId`, each with a non-zero authenticator.
     function initializeAccount(InitialActor[] calldata initialActors) external nonZeroAccount(msg.sender) {
         address account = msg.sender;
         if (account.code.length != 0) revert AlreadyDeployed();
@@ -286,7 +279,7 @@ contract Keystore {
     /// @dev Calls {IKeystoreImport.confirmKeystoreImport} via `STATICCALL` on `msg.sender`, validates the returned
     ///      actor set (failing with its specific validation error before digest mismatch), and installs it only
     ///      when `digest == computeImportDigest(msg.sender, actors)`.
-    ///      Sets {FLAG_DEFAULT_EOA_REVOKED}; all imported actors have `expiry == 0`.
+    ///      Sets {FLAG_DEFAULT_EOA_REVOKED}. Imported actors already expired at import are not written.
     function importAccount() external nonZeroAccount(msg.sender) {
         address account = msg.sender;
         if (_isInitialized(account)) revert AlreadyInitialized();
@@ -314,6 +307,7 @@ contract Keystore {
                     INITIAL_ACTOR_TYPEHASH,
                     initialActors[i].actorId,
                     initialActors[i].authenticator,
+                    initialActors[i].expiry,
                     initialActors[i].scope
                 )
             );
@@ -475,10 +469,12 @@ contract Keystore {
 
     function _initializeActors(address account, InitialActor[] memory initialActors) private {
         for (uint256 i; i < initialActors.length; i++) {
+            InitialActor memory actor = initialActors[i];
+            if (_isExpired(actor.expiry)) continue;
             _authorizeActor(
                 account,
-                initialActors[i].actorId,
-                ActorConfig({authenticator: initialActors[i].authenticator, expiry: 0, scope: initialActors[i].scope})
+                actor.actorId,
+                ActorConfig({authenticator: actor.authenticator, expiry: actor.expiry, scope: actor.scope})
             );
         }
     }
@@ -491,9 +487,6 @@ contract Keystore {
             _revokeActor(account, u.actorId);
             return;
         }
-
-        if (!Scopes.isValid(u.scope)) revert InvalidScope();
-        if (Scopes.isConfig(u.scope) && u.expiry != 0) revert ConfigCannotExpire();
 
         // Already-expired sequenced grant: clear any existing actor at actorId without writing dead storage.
         if (_isExpired(u.expiry)) {
@@ -542,7 +535,6 @@ contract Keystore {
             InitialActor memory actor = initialActors[i];
             if (actor.actorId <= previousActorId) revert ActorsNotSortedOrDuplicate();
             if (actor.authenticator == address(0)) revert InvalidAuthenticator();
-            if (!Scopes.isValid(actor.scope)) revert InvalidScope();
             previousActorId = actor.actorId;
         }
     }

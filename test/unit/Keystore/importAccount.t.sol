@@ -78,6 +78,7 @@ contract DelegatedImportWallet {
         actors[0] = Keystore.InitialActor({
             actorId: bytes32(uint256(uint160(address(this)))),
             authenticator: KEYSTORE.K1_AUTHENTICATOR(),
+            expiry: 0,
             scope: Scopes.OWNER
         });
         if (msg.sender != address(KEYSTORE)) return (bytes32(0), actors);
@@ -140,10 +141,10 @@ contract ConstructorImporter {
 /// @notice Branch-complete, fuzzed test suite for {Keystore.importAccount}.
 contract ImportAccountTest is KeystoreTest {
     bytes32 constant ACTOR_INITIALIZATION_TYPEHASH = keccak256(
-        "ActorInitialization(bytes32 accountId,InitialActor[] initialActors)InitialActor(bytes32 actorId,address authenticator,uint8 scope)"
+        "KeystoreInitialization(bytes32 accountId,InitialActor[] initialActors)InitialActor(bytes32 actorId,address authenticator,uint48 expiry,uint8 scope)"
     );
     bytes32 constant INITIAL_ACTOR_TYPEHASH =
-        keccak256("InitialActor(bytes32 actorId,address authenticator,uint8 scope)");
+        keccak256("InitialActor(bytes32 actorId,address authenticator,uint48 expiry,uint8 scope)");
 
     function _computeImportDigest(address account, Keystore.InitialActor[] memory initialActors)
         internal
@@ -157,6 +158,7 @@ contract ImportAccountTest is KeystoreTest {
                     INITIAL_ACTOR_TYPEHASH,
                     initialActors[i].actorId,
                     initialActors[i].authenticator,
+                    initialActors[i].expiry,
                     initialActors[i].scope
                 )
             );
@@ -173,7 +175,7 @@ contract ImportAccountTest is KeystoreTest {
     function _singleAdmin(address signer) internal view returns (Keystore.InitialActor[] memory actors) {
         actors = new Keystore.InitialActor[](1);
         actors[0] = Keystore.InitialActor({
-            actorId: bytes32(uint256(uint160(signer))), authenticator: k1Authenticator, scope: Scopes.OWNER
+            actorId: bytes32(uint256(uint160(signer))), authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER
         });
     }
 
@@ -187,6 +189,7 @@ contract ImportAccountTest is KeystoreTest {
             actors[i] = Keystore.InitialActor({
                 actorId: bytes32(uint256(uint160(address(uint160(base + i))))),
                 authenticator: k1Authenticator,
+                expiry: 0,
                 scope: Scopes.OWNER
             });
         }
@@ -268,28 +271,18 @@ contract ImportAccountTest is KeystoreTest {
         bytes32 hi = idA < idB ? idB : idA;
 
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](2);
-        actors[0] = Keystore.InitialActor({actorId: hi, authenticator: k1Authenticator, scope: Scopes.OWNER});
-        actors[1] = Keystore.InitialActor({actorId: lo, authenticator: k1Authenticator, scope: Scopes.OWNER});
+        actors[0] = Keystore.InitialActor({actorId: hi, authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER});
+        actors[1] = Keystore.InitialActor({actorId: lo, authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER});
 
         ImportableWallet wallet = new ImportableWallet(keystore, vm.addr(1), actors);
         vm.expectRevert(Keystore.ActorsNotSortedOrDuplicate.selector);
         _importAs(address(wallet));
     }
 
-    function test_importAccount_revert_zeroScope(bytes32 actorId) public {
-        vm.assume(actorId != 0);
-        Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](1);
-        actors[0] = Keystore.InitialActor({actorId: actorId, authenticator: k1Authenticator, scope: 0});
-
-        ImportableWallet wallet = new ImportableWallet(keystore, vm.addr(1), actors);
-        vm.expectRevert(Keystore.InvalidScope.selector);
-        _importAs(address(wallet));
-    }
-
     function test_importAccount_revert_zeroAuthenticator(bytes32 actorId) public {
         vm.assume(actorId != 0);
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](1);
-        actors[0] = Keystore.InitialActor({actorId: actorId, authenticator: address(0), scope: Scopes.OWNER});
+        actors[0] = Keystore.InitialActor({actorId: actorId, authenticator: address(0), expiry: 0, scope: Scopes.OWNER});
 
         ImportableWallet wallet = new ImportableWallet(keystore, vm.addr(1), actors);
         vm.expectRevert(Keystore.InvalidAuthenticator.selector);

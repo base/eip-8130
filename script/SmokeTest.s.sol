@@ -20,7 +20,7 @@ contract SmokeTest is Script {
 
         // 1. Create account via external factory
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](1);
-        actors[0] = Keystore.InitialActor({actorId: actorId, authenticator: k1Auth, scope: Scopes.OWNER});
+        actors[0] = Keystore.InitialActor({actorId: actorId, authenticator: k1Auth, expiry: 0, scope: Scopes.OWNER});
 
         vm.startBroadcast(SIGNER_PK);
         address account = factory.createAccount(bytes32(0), defaultImpl, actors);

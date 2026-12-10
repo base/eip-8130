@@ -208,7 +208,7 @@ contract SessionPolicyTest is KeystoreTest {
 
     /// @notice Authorizing "$10/mo for 12 months", letting it expire, and renewing for Year 2 with the same grant
     ///         parameters reuses the exact same `grantId` and overwrites the exact same storage slots in both
-    ///         `DefaultAccount` and `SessionPolicy` (zero new slots allocated).
+    ///         the Keystore and `SessionPolicy` (zero new slots allocated).
     function test_subscriptionRenewal_overwritesSameGrantAndSpendSlot() public {
         SessionMockERC20 usdc = new SessionMockERC20();
         usdc.mint(account, 1_000e6);
@@ -243,7 +243,14 @@ contract SessionPolicyTest is KeystoreTest {
         DefaultAccount(payable(account)).executeByPolicy(subGrant, pull10);
 
         (, bytes32[] memory accountWrites) = vm.accesses(account);
-        assertEq(accountWrites.length, 1); // Overwrote the single existing grant slot
+        assertEq(accountWrites.length, 0);
+        (, bytes32[] memory keystoreWrites) = vm.accesses(address(keystore));
+        for (uint256 i; i < keystoreWrites.length; i++) {
+            // Only the existing grant actor slot and the change sequence are written.
+            assertTrue(
+                keystoreWrites[i] == _actorSlot(grantId, account) || keystoreWrites[i] == _accountStateSlot(account)
+            );
+        }
         (, bytes32[] memory policyWrites) = vm.accesses(address(policy));
         assertEq(policyWrites.length, 1); // Overwrote the single existing PeriodUsage slot
         assertEq(usdc.balanceOf(bob), 20e6);

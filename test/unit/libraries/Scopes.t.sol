@@ -54,9 +54,4 @@ contract ScopesTest is Test {
         assertEq(Scopes.isOperator(scope), (scope & Scopes.OPERATOR) != 0);
         assertEq(Scopes.isPayer(scope), (scope & Scopes.PAYER) != 0);
     }
-
-    /// @notice Write-time validity: any non-zero scope.
-    function test_isValid(uint8 scope) public pure {
-        assertEq(Scopes.isValid(scope), scope != 0);
-    }
 }

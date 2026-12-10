@@ -177,7 +177,7 @@ contract DelegateAuthenticatorTest is KeystoreTest {
         // Account B has the 2-of-2 ThresholdAuthenticator as OWNER.
         Keystore.InitialActor[] memory bActors = new Keystore.InitialActor[](1);
         bActors[0] = Keystore.InitialActor({
-            actorId: cfgId, authenticator: address(thresholdAuthenticator), scope: Scopes.OWNER
+            actorId: cfgId, authenticator: address(thresholdAuthenticator), expiry: 0, scope: Scopes.OWNER
         });
         address accountB = factory.createAccount(bytes32("treasuryB"), defaultAccountImplementation, bActors);
 

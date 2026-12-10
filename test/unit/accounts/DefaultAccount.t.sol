@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.30;
 
+import {Keystore} from "../../../src/Keystore.sol";
 import {DefaultAccount, Call} from "../../../src/accounts/DefaultAccount.sol";
 import {IPolicy} from "../../../src/interfaces/IPolicy.sol";
 import {Scopes} from "../../../src/libraries/Scopes.sol";
@@ -225,9 +226,9 @@ contract DefaultAccountTest is KeystoreTest {
         return DefaultAccount.PolicyGrant({policy: address(mockPolicy), salt: bytes32(salt), policyData: ""});
     }
 
-    /// @notice The account installs a grant from its own call; the caller then executes it from its own transaction
-    ///         with zero signatures in calldata and zero account storage writes per use. Nothing touches Keystore.
-    function test_policyGrant_installByAccountAndExecute() public {
+    /// @notice The grant is one zero-scope Keystore actor (`authenticator = policy`); the caller then executes it
+    ///         from its own transaction with zero signatures in calldata and zero storage writes per use.
+    function test_policyGrant_installAsKeystoreActorAndExecute() public {
         (address account,) = _createK1Account(ACTOR_PK);
         DefaultAccount acc = DefaultAccount(payable(account));
         address sessionCaller = address(0x5E55);
@@ -239,21 +240,18 @@ contract DefaultAccountTest is KeystoreTest {
         vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyGrantNotAuthorized.selector, grantId));
         acc.executeByPolicy(grant, cd);
 
-        vm.record();
-        vm.expectEmit(address(account));
-        emit DefaultAccount.GrantInstalled(
-            grantId, sessionCaller, address(mockPolicy), uint48(block.timestamp + 1 days)
-        );
-        assertEq(_installGrant(account, sessionCaller, grant, uint48(block.timestamp + 1 days)), grantId);
-        (, bytes32[] memory keystoreWrites) = vm.accesses(address(keystore));
-        assertEq(keystoreWrites.length, 0);
+        uint48 expiry = uint48(block.timestamp + 1 days);
+        assertEq(_installGrant(account, sessionCaller, grant, expiry), grantId);
+        assertEq(vm.load(address(keystore), _actorSlot(grantId, account)), _actorWord(address(mockPolicy), expiry, 0));
         assertTrue(acc.isPolicyAuthorized(sessionCaller, grant));
 
         vm.record();
         vm.prank(sessionCaller);
         acc.executeByPolicy(grant, cd);
         (, bytes32[] memory accountWrites) = vm.accesses(account);
+        (, bytes32[] memory keystoreWrites) = vm.accesses(address(keystore));
         assertEq(accountWrites.length, 0);
+        assertEq(keystoreWrites.length, 0);
         assertEq(target.value(), 11);
         assertTrue(mockPolicy.postCalled());
         assertEq(mockPolicy.lastGrantId(), grantId);
@@ -264,66 +262,57 @@ contract DefaultAccountTest is KeystoreTest {
         assertEq(target.value(), 22);
     }
 
-    /// @notice Install/revoke require `address(this)` or a live operational k1 actor; PAYER-only, CONFIG-only, and
-    ///         arbitrary callers (including the grant's own caller) are rejected.
-    function test_installGrant_authority(uint256 opSeed, uint256 payerSeed, uint256 configSeed) public {
+    /// @notice Installing a grant is a Keystore account change, so it requires `CONFIG`: an `OPERATOR`- or
+    ///         `PAYER`-only key cannot install one, while a `CONFIG`-only key can install and revoke it.
+    function test_policyGrant_installRequiresConfig(uint256 opSeed, uint256 payerSeed, uint256 configSeed) public {
         (address account,) = _createK1Account(ACTOR_PK);
         DefaultAccount acc = DefaultAccount(payable(account));
-        address op = vm.addr(_boundK1Pk(opSeed));
-        address payer = vm.addr(_boundK1Pk(payerSeed));
-        address config = vm.addr(_boundK1Pk(configSeed));
-        vm.assume(op != payer && op != config && payer != config);
-        vm.assume(op != account && payer != account && config != account);
-        vm.assume(op != vm.addr(ACTOR_PK) && payer != vm.addr(ACTOR_PK) && config != vm.addr(ACTOR_PK));
+        uint256 opPk = _boundK1Pk(opSeed);
+        uint256 payerPk = _boundK1Pk(payerSeed);
+        uint256 configPk = _boundK1Pk(configSeed);
+        vm.assume(opPk != payerPk && opPk != configPk && payerPk != configPk);
+        vm.assume(opPk != ACTOR_PK && payerPk != ACTOR_PK && configPk != ACTOR_PK);
 
-        _authorizeActorWithScope(account, ACTOR_PK, bytes32(uint256(uint160(op))), k1Authenticator, Scopes.OPERATOR);
-        _authorizeActorWithScope(account, ACTOR_PK, bytes32(uint256(uint160(payer))), k1Authenticator, Scopes.PAYER);
-        _authorizeActorWithScope(account, ACTOR_PK, bytes32(uint256(uint160(config))), k1Authenticator, Scopes.CONFIG);
+        _authorizeActorWithScope(
+            account, ACTOR_PK, bytes32(uint256(uint160(vm.addr(opPk)))), k1Authenticator, Scopes.OPERATOR
+        );
+        _authorizeActorWithScope(
+            account, ACTOR_PK, bytes32(uint256(uint160(vm.addr(payerPk)))), k1Authenticator, Scopes.PAYER
+        );
+        _authorizeActorWithScope(
+            account, ACTOR_PK, bytes32(uint256(uint160(vm.addr(configPk)))), k1Authenticator, Scopes.CONFIG
+        );
 
         address caller = address(0x5E55);
         DefaultAccount.PolicyGrant memory grant = _grant(1);
+        Keystore.ActorUpdate memory u = acc.grantActorUpdate(caller, grant, 0);
 
-        address[3] memory rejected = [payer, config, caller];
+        uint256[2] memory rejected = [opPk, payerPk];
         for (uint256 i; i < rejected.length; i++) {
-            vm.prank(rejected[i]);
-            vm.expectRevert(DefaultAccount.UnauthorizedCaller.selector);
-            acc.installGrant(caller, grant, 0);
+            Keystore.SignedAccountChanges memory s = _localBatch(rejected[i], account, _one(u));
+            vm.expectRevert(Keystore.UnauthorizedAccountChange.selector);
+            keystore.applySignedAccountChanges(account, s);
         }
 
-        vm.prank(op);
-        bytes32 grantId = acc.installGrant(caller, grant, 0);
+        _applyLocal(configPk, account, _one(u));
         assertTrue(acc.isPolicyAuthorized(caller, grant));
 
-        for (uint256 i; i < rejected.length; i++) {
-            vm.prank(rejected[i]);
-            vm.expectRevert(DefaultAccount.UnauthorizedCaller.selector);
-            acc.revokeGrant(grantId);
-        }
-
-        vm.prank(op);
-        acc.revokeGrant(grantId);
+        _revokeActor(account, configPk, u.actorId);
         assertFalse(acc.isPolicyAuthorized(caller, grant));
     }
 
-    function test_installGrant_revert_invalidParams() public {
+    /// @notice A grant actor carries scope 0x00: it cannot drive {execute} or satisfy ERC-1271, even for its caller.
+    function test_policyGrant_grantsNoKeyCapability() public {
         (address account,) = _createK1Account(ACTOR_PK);
         DefaultAccount acc = DefaultAccount(payable(account));
-        DefaultAccount.PolicyGrant memory grant = _grant(1);
+        address caller = address(0x5E55);
+        bytes32 grantId = _installGrant(account, caller, _grant(1), 0);
 
-        vm.startPrank(account);
-        vm.expectRevert(DefaultAccount.InvalidGrantCaller.selector);
-        acc.installGrant(address(0), grant, 0);
-
-        grant.policy = address(0);
-        vm.expectRevert(DefaultAccount.InvalidPolicy.selector);
-        acc.installGrant(address(0x5E55), grant, 0);
-
-        grant.policy = address(mockPolicy);
-        vm.expectRevert(DefaultAccount.InvalidGrantExpiry.selector);
-        acc.installGrant(address(0x5E55), grant, uint48(block.timestamp - 1));
-
-        acc.installGrant(address(0x5E55), grant, uint48(block.timestamp));
-        vm.stopPrank();
+        assertEq(keystore.getActorConfig(account, grantId).scope, 0);
+        assertFalse(acc.isAuthorizedCaller(caller));
+        vm.prank(caller);
+        vm.expectRevert(DefaultAccount.UnauthorizedCaller.selector);
+        acc.execute(address(target), 0, abi.encodeCall(MockTarget.setValue, (1)));
     }
 
     /// @notice Revocation deletes the record to zero with no tombstone and leaves sibling grants intact.
@@ -337,14 +326,9 @@ contract DefaultAccountTest is KeystoreTest {
         bytes32 id1 = _installGrant(account, caller, g1, 0);
         _installGrant(account, caller, g2, 0);
 
-        vm.expectEmit(address(account));
-        emit DefaultAccount.GrantRevoked(id1);
-        vm.prank(account);
-        acc.revokeGrant(id1);
+        _revokeActor(account, ACTOR_PK, id1);
         assertFalse(acc.isPolicyAuthorized(caller, g1));
-        DefaultAccount.GrantRecord memory record = acc.getGrant(id1);
-        assertFalse(record.installed);
-        assertEq(record.expiry, 0);
+        assertEq(vm.load(address(keystore), _actorSlot(id1, account)), bytes32(0));
 
         bytes memory cd = abi.encode(address(target), uint256(0), abi.encodeCall(MockTarget.setValue, (7)), false);
         vm.prank(caller);
@@ -356,7 +340,8 @@ contract DefaultAccountTest is KeystoreTest {
         assertEq(target.value(), 7);
     }
 
-    /// @notice Renewing with the same parameters overwrites the same grant slot.
+    /// @notice An expired grant stays in its Keystore slot (dead on read, reclaimable by pruning) until renewed,
+    ///         and renewing with the same parameters overwrites that same slot.
     function test_policyGrant_renewalOverwritesSameSlot() public {
         (address account,) = _createK1Account(ACTOR_PK);
         DefaultAccount acc = DefaultAccount(payable(account));
@@ -365,18 +350,17 @@ contract DefaultAccountTest is KeystoreTest {
 
         uint48 expiry = uint48(block.timestamp + 100);
         bytes32 grantId = _installGrant(account, caller, g, expiry);
+        bytes32 slot = _actorSlot(grantId, account);
         vm.warp(expiry + 1);
         assertFalse(acc.isPolicyAuthorized(caller, g));
-        assertTrue(acc.getGrant(grantId).installed);
+        assertTrue(vm.load(address(keystore), slot) != bytes32(0));
 
-        vm.record();
         _installGrant(account, caller, g, expiry + 101);
-        (, bytes32[] memory writes) = vm.accesses(account);
-        assertEq(writes.length, 1);
+        assertEq(vm.load(address(keystore), slot), _actorWord(address(mockPolicy), expiry + 101, 0));
         assertTrue(acc.isPolicyAuthorized(caller, g));
     }
 
-    /// @notice A Keystore actor at the grant's id does not authorize a policy grant.
+    /// @notice A Keystore actor at the grant's id under a different authenticator does not authorize the grant.
     function test_policyGrant_keystoreActorDoesNotAuthorize() public {
         (address account,) = _createK1Account(ACTOR_PK);
         DefaultAccount acc = DefaultAccount(payable(account));
@@ -411,10 +395,16 @@ contract DefaultAccountTest is KeystoreTest {
         vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyGrantNotAuthorized.selector, badCallerGrantId));
         acc.executeByPolicy(g, cd);
 
-        // Policy-generated calls cannot target address(this) (so cannot install grants) or KEYSTORE.
-        bytes memory selfCall = abi.encode(
-            account, uint256(0), abi.encodeCall(DefaultAccount.installGrant, (address(0xBAD), g, uint48(0))), false
-        );
+        // A zero policy address never matches a live record.
+        DefaultAccount.PolicyGrant memory noPolicy = _grant(3);
+        noPolicy.policy = address(0);
+        vm.prank(allowedCaller);
+        vm.expectRevert(DefaultAccount.InvalidPolicy.selector);
+        acc.executeByPolicy(noPolicy, cd);
+
+        // Policy-generated calls cannot target address(this) or KEYSTORE.
+        bytes memory selfCall =
+            abi.encode(account, uint256(0), abi.encodeCall(DefaultAccount.execute, (address(target), 0, "")), false);
         vm.prank(allowedCaller);
         vm.expectRevert(abi.encodeWithSelector(DefaultAccount.PolicyCallTargetNotAllowed.selector, account));
         acc.executeByPolicy(g, selfCall);

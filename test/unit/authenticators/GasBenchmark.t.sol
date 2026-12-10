@@ -53,7 +53,10 @@ contract GasBenchmarkTest is Test {
             address signerA = vm.addr(pkA);
             Keystore.InitialActor[] memory actorsA = new Keystore.InitialActor[](1);
             actorsA[0] = Keystore.InitialActor({
-                actorId: ActorId.fromAddress(signerA), authenticator: keystore.K1_AUTHENTICATOR(), scope: Scopes.OWNER
+                actorId: ActorId.fromAddress(signerA),
+                authenticator: keystore.K1_AUTHENTICATOR(),
+                expiry: 0,
+                scope: Scopes.OWNER
             });
             address accountA = factory.createAccount(bytes32("benchA"), defaultImpl, actorsA);
             (uint8 v, bytes32 r, bytes32 s) = vm.sign(pkA, testHash);

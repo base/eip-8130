@@ -13,7 +13,7 @@ import {RecurringAllowance} from "./RecurringAllowance.sol";
 ///         allowlists, per-asset recipient allowlists, and per-token / native-ETH recurring or one-time spend limits.
 ///
 /// @dev Designed to be called through an account's policy executor (e.g. {DefaultAccount.executeByPolicy}).
-///      Authorization, expiry, revocation, and slot-overwriting renewal live in the account's grant record; this
+///      Authorization, expiry, revocation, and slot-overwriting renewal live in the grant's Keystore actor; this
 ///      contract stores only mutable spend usage keyed by `(account, grantId, token)`.
 ///      Open grants (`caller == address(0)`) are refused: this policy requires a caller-bound grant.
 contract SessionPolicy is Policy {

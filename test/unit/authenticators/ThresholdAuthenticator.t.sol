@@ -100,8 +100,9 @@ contract ThresholdAuthenticatorTest is KeystoreTest {
         bytes32 id0 = thresholdAuthenticator.computeConfigHash(cfg0);
 
         Keystore.InitialActor[] memory initActors = new Keystore.InitialActor[](1);
-        initActors[0] =
-            Keystore.InitialActor({actorId: id0, authenticator: address(thresholdAuthenticator), scope: Scopes.OWNER});
+        initActors[0] = Keystore.InitialActor({
+            actorId: id0, authenticator: address(thresholdAuthenticator), expiry: 0, scope: Scopes.OWNER
+        });
         address account = factory.createAccount(bytes32("multisig"), defaultAccountImplementation, initActors);
 
         ThresholdAuthenticator.Owner[] memory o1 = new ThresholdAuthenticator.Owner[](2);

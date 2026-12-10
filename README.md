@@ -15,7 +15,7 @@ EIP-8130 defines the **Keystore**, an onchain account configuration contract (en
 | Contract | Role | Description |
 |----------|------|-------------|
 | `Keystore` | System / Precompile | Minimal store of each account's own actors (`initializeAccount`, `importAccount`, `applySignedAccountChanges`, `authenticateActor`, `validateSignature`, `getActorConfig`, `getAccountState`). 1 slot per actor, protocol-prunable expiry, no built-in factory, no lock, no epochs |
-| `Scopes` | Library | Fail-closed `uint8` capability bitmask (no bit implies another): `CONFIG (0x01, expiry == 0)`, `OPERATOR (0x02)`, `PAYER (0x04)`, bits 3–7 reserved; `OWNER = 0x07` for the implicit EOA self-actor |
+| `Scopes` | Library | Fail-closed `uint8` capability bitmask (no bit implies another): `CONFIG (0x01)`, `OPERATOR (0x02)`, `PAYER (0x04)`, bits 3–7 reserved; `OWNER = 0x07` for the implicit EOA self-actor; `0x00` grants no protocol capability (policy grants) |
 
 ### Canonical Authenticators
 
@@ -34,7 +34,7 @@ EIP-8130 does not mandate any account bytecode or factory. This repository provi
 | Contract | Role | Description |
 |----------|------|-------------|
 | `KeystoreAccountFactory` | Suggested external factory | Deterministic CREATE2 factory deploying 45-byte EIP-1167 proxies whose constructor initializes actors via `Keystore.initializeAccount` |
-| `DefaultAccount` | Suggested reference account | Reference account with `execute` / `executeBatch`, ERC-1271 (`isValidSignature`), and account-installed policy grants for external callers (`installGrant` / `revokeGrant` / `executeByPolicy`, 1 slot per grant) |
+| `DefaultAccount` | Suggested reference account | Reference account with `execute` / `executeBatch`, ERC-1271 (`isValidSignature`), and policy grants for external callers (`executeByPolicy`) stored as scope-`0x00` Keystore actors (`actorId = grantId`, `authenticator = policy`, 1 prunable slot per grant) |
 | `SessionPolicy` | Example policy (unaudited) | Per-token spend caps and call/selector/recipient allowlists driven through `DefaultAccount.executeByPolicy` |
 
 ## Build & Test

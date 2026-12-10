@@ -29,7 +29,7 @@ contract InitializeAccountTest is KeystoreTest {
     function _oneAdmin(address signer) internal view returns (Keystore.InitialActor[] memory actors) {
         actors = new Keystore.InitialActor[](1);
         actors[0] = Keystore.InitialActor({
-            actorId: bytes32(uint256(uint160(signer))), authenticator: k1Authenticator, scope: Scopes.OWNER
+            actorId: bytes32(uint256(uint160(signer))), authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER
         });
     }
 
@@ -88,8 +88,8 @@ contract InitializeAccountTest is KeystoreTest {
         bytes32 hi = idA < idB ? idB : idA;
 
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](2);
-        actors[0] = Keystore.InitialActor({actorId: hi, authenticator: k1Authenticator, scope: Scopes.OWNER});
-        actors[1] = Keystore.InitialActor({actorId: lo, authenticator: k1Authenticator, scope: Scopes.OWNER});
+        actors[0] = Keystore.InitialActor({actorId: hi, authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER});
+        actors[1] = Keystore.InitialActor({actorId: lo, authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER});
 
         vm.expectRevert(Keystore.ActorsNotSortedOrDuplicate.selector);
         new ConstructorInitializer(keystore, actors);
@@ -98,8 +98,8 @@ contract InitializeAccountTest is KeystoreTest {
     function test_initializeAccount_revert_duplicateActors(bytes32 id) public {
         vm.assume(id != 0);
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](2);
-        actors[0] = Keystore.InitialActor({actorId: id, authenticator: k1Authenticator, scope: Scopes.OWNER});
-        actors[1] = Keystore.InitialActor({actorId: id, authenticator: k1Authenticator, scope: Scopes.OWNER});
+        actors[0] = Keystore.InitialActor({actorId: id, authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER});
+        actors[1] = Keystore.InitialActor({actorId: id, authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER});
 
         vm.expectRevert(Keystore.ActorsNotSortedOrDuplicate.selector);
         new ConstructorInitializer(keystore, actors);
@@ -107,7 +107,9 @@ contract InitializeAccountTest is KeystoreTest {
 
     function test_initializeAccount_revert_zeroActorId() public {
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](1);
-        actors[0] = Keystore.InitialActor({actorId: bytes32(0), authenticator: k1Authenticator, scope: Scopes.OWNER});
+        actors[0] = Keystore.InitialActor({
+            actorId: bytes32(0), authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER
+        });
 
         vm.expectRevert(Keystore.ActorsNotSortedOrDuplicate.selector);
         new ConstructorInitializer(keystore, actors);
@@ -116,22 +118,50 @@ contract InitializeAccountTest is KeystoreTest {
     function test_initializeAccount_revert_zeroAuthenticator(bytes32 id) public {
         vm.assume(id != 0);
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](1);
-        actors[0] = Keystore.InitialActor({actorId: id, authenticator: address(0), scope: Scopes.OWNER});
+        actors[0] = Keystore.InitialActor({actorId: id, authenticator: address(0), expiry: 0, scope: Scopes.OWNER});
 
         vm.expectRevert(Keystore.InvalidAuthenticator.selector);
         new ConstructorInitializer(keystore, actors);
     }
 
-    function test_initializeAccount_revert_zeroScope(bytes32 id) public {
-        vm.assume(id != 0);
-        Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](1);
-        actors[0] = Keystore.InitialActor({actorId: id, authenticator: k1Authenticator, scope: 0});
+    // ── Happy paths ──
 
-        vm.expectRevert(Keystore.InvalidScope.selector);
-        new ConstructorInitializer(keystore, actors);
+    /// @notice A zero-scope initial actor (e.g. a policy grant) is stored verbatim and grants no capability.
+    function test_initializeAccount_success_zeroScopeStored(bytes32 id, address policy) public {
+        vm.assume(id != 0 && policy != address(0));
+        Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](1);
+        actors[0] = Keystore.InitialActor({actorId: id, authenticator: policy, expiry: 0, scope: 0});
+
+        ConstructorInitializer account = new ConstructorInitializer(keystore, actors);
+
+        Keystore.ActorConfig memory cfg = keystore.getActorConfig(address(account), id);
+        assertEq(cfg.authenticator, policy);
+        assertEq(cfg.scope, 0);
     }
 
-    // ── Happy paths ──
+    /// @notice Initial actors may carry an expiry, including CONFIG actors; one already expired is not written.
+    function test_initializeAccount_success_initialExpiry(uint256 pkSeed, uint48 delta) public {
+        vm.warp(1_000_000);
+        delta = uint48(bound(delta, 1, 1_000_000));
+        bytes32 live = bytes32(uint256(uint160(vm.addr(_boundK1Pk(pkSeed)))));
+        bytes32 dead = bytes32(uint256(live) + 1);
+
+        Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](2);
+        actors[0] = Keystore.InitialActor({
+            actorId: live, authenticator: k1Authenticator, expiry: uint48(block.timestamp) + delta, scope: Scopes.OWNER
+        });
+        actors[1] = Keystore.InitialActor({
+            actorId: dead, authenticator: k1Authenticator, expiry: uint48(block.timestamp) - 1, scope: Scopes.OPERATOR
+        });
+
+        ConstructorInitializer account = new ConstructorInitializer(keystore, actors);
+
+        Keystore.ActorConfig memory cfg = keystore.getActorConfig(address(account), live);
+        assertEq(cfg.scope, Scopes.OWNER);
+        assertEq(cfg.expiry, uint48(block.timestamp) + delta);
+        assertEq(keystore.getActorConfig(address(account), dead).authenticator, address(0));
+        assertEq(vm.load(address(keystore), _actorSlot(dead, address(account))), bytes32(0));
+    }
 
     /// @notice Constructor initialization writes actors, sets INITIALIZED | DEFAULT_EOA_REVOKED, leaves sequences at 0,
     ///         and emits AccountInitialized.
@@ -165,13 +195,17 @@ contract InitializeAccountTest is KeystoreTest {
 
         Keystore.InitialActor[] memory actors = new Keystore.InitialActor[](2);
         if (id1 < id2) {
-            actors[0] = Keystore.InitialActor({actorId: id1, authenticator: k1Authenticator, scope: Scopes.OWNER});
-            actors[1] =
-                Keystore.InitialActor({actorId: id2, authenticator: address(p256Authenticator), scope: Scopes.PAYER});
-        } else {
             actors[0] =
-                Keystore.InitialActor({actorId: id2, authenticator: address(p256Authenticator), scope: Scopes.PAYER});
-            actors[1] = Keystore.InitialActor({actorId: id1, authenticator: k1Authenticator, scope: Scopes.OWNER});
+                Keystore.InitialActor({actorId: id1, authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER});
+            actors[1] = Keystore.InitialActor({
+                actorId: id2, authenticator: address(p256Authenticator), expiry: 0, scope: Scopes.PAYER
+            });
+        } else {
+            actors[0] = Keystore.InitialActor({
+                actorId: id2, authenticator: address(p256Authenticator), expiry: 0, scope: Scopes.PAYER
+            });
+            actors[1] =
+                Keystore.InitialActor({actorId: id1, authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER});
         }
 
         ConstructorInitializer account = new ConstructorInitializer(keystore, actors);

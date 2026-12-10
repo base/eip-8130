@@ -8,7 +8,7 @@ import {SessionPolicy} from "../../../src/policies/SessionPolicy.sol";
 import {KeystoreTest} from "../../lib/KeystoreTest.sol";
 import {SessionMockERC20, SessionMockTarget} from "./SessionPolicy.t.sol";
 
-/// @notice Gas benchmarks for {SessionPolicy} driven through {DefaultAccount.executeByPolicy} with an account-installed grant.
+/// @notice Gas benchmarks for {SessionPolicy} driven through {DefaultAccount.executeByPolicy} with a Keystore grant actor.
 contract SessionPolicyGasTest is KeystoreTest {
     SessionPolicy internal policy;
     SessionMockERC20 internal token;
@@ -60,9 +60,8 @@ contract SessionPolicyGasTest is KeystoreTest {
         bytes memory cd = abi.encode(actions);
 
         uint48 expiry = uint48(block.timestamp + 365 days);
-        vm.prank(account);
         uint256 g0 = gasleft();
-        DefaultAccount(payable(account)).installGrant(sessionKey, lastGrant, expiry);
+        _installGrant(account, sessionKey, lastGrant, expiry);
         uint256 installGas = g0 - gasleft();
 
         vm.startPrank(sessionKey);
@@ -75,7 +74,7 @@ contract SessionPolicyGasTest is KeystoreTest {
         uint256 repeatGas = g0 - gasleft();
         vm.stopPrank();
 
-        console.log("installGrant (account call):", installGas);
+        console.log("install grant (CONFIG-signed Keystore actor, incl. test signing):", installGas);
         console.log("executeByPolicy (first use):", firstUseGas);
         console.log("executeByPolicy (repeat):", repeatGas);
     }

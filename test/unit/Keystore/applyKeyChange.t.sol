@@ -5,8 +5,8 @@ import {Keystore} from "../../../src/Keystore.sol";
 import {Scopes} from "../../../src/libraries/Scopes.sol";
 import {KeystoreTest} from "../../lib/KeystoreTest.sol";
 
-/// @notice Unit tests for flat {Keystore.ActorUpdate} semantics (authorize, revoke, CONFIG expiry invariant,
-///         zero-scope rejection, self-actor irreversible flag, and events).
+/// @notice Unit tests for flat {Keystore.ActorUpdate} semantics (authorize, revoke, expiring CONFIG actors,
+///         zero-scope records, self-actor irreversible flag, and events).
 contract ApplyActorUpdateTest is KeystoreTest {
     bytes32 constant ACTOR_A = bytes32(uint256(0xA1));
     bytes32 constant ACTOR_B = bytes32(uint256(0xB2));
@@ -32,26 +32,37 @@ contract ApplyActorUpdateTest is KeystoreTest {
         keystore.applySignedAccountChanges(account, s);
     }
 
-    function test_authorize_revert_zeroScope(uint256 pkSeed) public {
+    /// @notice A zero-scope actor (e.g. a policy grant) is stored verbatim and grants no capability.
+    function test_authorize_success_zeroScope(uint256 pkSeed, address policy) public {
+        vm.assume(policy != address(0));
         uint256 pk = _boundK1Pk(pkSeed);
         (address account,) = _createK1Account(pk);
 
-        Keystore.SignedAccountChanges memory s =
-            _localBatch(pk, account, _one(_authorizeUpdate(ACTOR_A, k1Authenticator, 0, 0)));
-        vm.expectRevert(Keystore.InvalidScope.selector);
-        keystore.applySignedAccountChanges(account, s);
+        _applyLocal(pk, account, _one(_authorizeUpdate(ACTOR_A, policy, 0, _future(1 days))));
+
+        Keystore.ActorConfig memory cfg = keystore.getActorConfig(account, ACTOR_A);
+        assertEq(cfg.authenticator, policy);
+        assertEq(cfg.scope, 0);
+        assertEq(cfg.expiry, _future(1 days));
     }
 
-    /// @notice Normative invariant: CONFIG actors MUST have expiry == 0.
-    function test_authorize_revert_configCannotExpire(uint256 pkSeed, uint48 expirySeed, uint8 extraBits) public {
+    /// @notice CONFIG actors may expire; once expired they can no longer sign account changes.
+    function test_authorize_success_configExpires(uint256 pkSeed, uint256 configSeed, uint8 extraBits) public {
         uint256 pk = _boundK1Pk(pkSeed);
+        uint256 configPk = _boundK1Pk(configSeed);
         (address account,) = _createK1Account(pk);
-        uint48 expiry = uint48(bound(uint256(expirySeed), 1, uint256(type(uint48).max)));
+        address configSigner = vm.addr(configPk);
+        vm.assume(configSigner != vm.addr(pk));
+        bytes32 configId = bytes32(uint256(uint160(configSigner)));
         uint8 scope = extraBits | Scopes.CONFIG;
 
+        _applyLocal(pk, account, _one(_authorizeUpdate(configId, k1Authenticator, scope, _future(1 days))));
+        assertEq(keystore.getActorConfig(account, configId).expiry, _future(1 days));
+
+        vm.warp(block.timestamp + 1 days + 1);
         Keystore.SignedAccountChanges memory s =
-            _localBatch(pk, account, _one(_authorizeUpdate(ACTOR_A, k1Authenticator, scope, expiry)));
-        vm.expectRevert(Keystore.ConfigCannotExpire.selector);
+            _localBatch(configPk, account, _one(_authorizeUpdate(ACTOR_B, k1Authenticator, Scopes.OPERATOR, 0)));
+        vm.expectRevert(Keystore.ActorExpired.selector);
         keystore.applySignedAccountChanges(account, s);
     }
 
