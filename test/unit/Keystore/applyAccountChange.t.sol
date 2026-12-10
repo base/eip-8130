@@ -28,7 +28,7 @@ contract AccountChangeChannelTest is KeystoreTest {
         Keystore.AccountState memory st = keystore.getAccountState(account);
         assertEq(st.localSequence, 0);
         assertEq(st.multichainSequence, 0);
-        assertEq(st.flags, keystore.FLAG_DEFAULT_EOA_REVOKED());
+        assertEq(st.flags, keystore.FLAG_INITIALIZED());
     }
 
     /// @notice Local channel increments only localSequence; Multichain channel increments only multichainSequence.
@@ -45,8 +45,7 @@ contract AccountChangeChannelTest is KeystoreTest {
         assertEq(_multichainSeq(account), 1);
     }
 
-    /// @notice First signed write on a fresh EOA advances a sequence (closing importAccount) while leaving
-    ///         FLAG_DEFAULT_EOA_REVOKED unset unless selfActorId was touched.
+    /// @notice First signed write on a fresh EOA advances a sequence (closing importAccount) and sets no flag.
     function test_firstSignedWriteOnEoa_setsInitializedFlagAndBlocksImport(uint256 eoaSeed) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
@@ -56,7 +55,7 @@ contract AccountChangeChannelTest is KeystoreTest {
         Keystore.AccountState memory st = keystore.getAccountState(eoa);
         assertEq(st.multichainSequence, 1);
         assertEq(st.localSequence, 0);
-        assertEq(st.flags, 0); // DEFAULT_EOA_REVOKED still unset; the advanced sequence alone marks it initialized
+        assertEq(st.flags, 0); // the advanced sequence alone marks it initialized
 
         vm.expectRevert(Keystore.AlreadyInitialized.selector);
         vm.prank(eoa);

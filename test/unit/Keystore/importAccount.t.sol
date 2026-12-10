@@ -330,7 +330,7 @@ contract ImportAccountTest is KeystoreTest {
         Keystore.AccountState memory st = keystore.getAccountState(address(wallet));
         assertEq(st.localSequence, 0);
         assertEq(st.multichainSequence, 0);
-        assertEq(st.flags, keystore.FLAG_DEFAULT_EOA_REVOKED());
+        assertEq(st.flags, keystore.FLAG_INITIALIZED());
         assertTrue(_isActor(address(wallet), bytes32(uint256(uint160(owner)))));
         assertFalse(_isActor(address(wallet), bytes32(uint256(uint160(address(wallet))))));
     }
@@ -343,23 +343,28 @@ contract ImportAccountTest is KeystoreTest {
         assertTrue(_isActor(address(wallet), bytes32(uint256(uint160(owner)))));
     }
 
-    /// @notice Even when a 7702-delegated EOA imports its own self-actorId as K1_AUTHENTICATOR, FLAG_DEFAULT_EOA_REVOKED
-    ///         stays permanently set (retiring legacy EOA tx types) while the self key lives explicitly in `_actors`.
-    function test_importAccount_success_7702_selfImportStillSetsDefaultEoaRevoked(uint256 eoaSeed) public {
+    /// @notice Importing a 7702-delegated EOA does not retire its native key: the implicit OWNER path stays live until
+    ///         EIP-7851 disables ECDSA, after which only the imported actors authenticate.
+    function test_importAccount_success_7702_importKeepsNativeKeyUntilEcdsaDisabled(uint256 eoaSeed) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
 
         DelegatedImportWallet impl = new DelegatedImportWallet(keystore);
-        vm.etch(eoa, abi.encodePacked(hex"ef0100", address(impl)));
+        _delegate(eoa, address(impl));
 
         _importAs(eoa);
 
         Keystore.AccountState memory st = keystore.getAccountState(eoa);
         assertEq(st.localSequence, 0);
         assertEq(st.multichainSequence, 0);
-        assertEq(st.flags, keystore.FLAG_DEFAULT_EOA_REVOKED());
+        assertEq(st.flags, keystore.FLAG_INITIALIZED());
 
         bytes32 selfId = bytes32(uint256(uint160(eoa)));
+        bytes32 hash = keccak256("msg");
+        assertEq(keystore.getActorConfig(eoa, selfId).scope, Scopes.OWNER);
+        assertEq(keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash)), selfId);
+
+        _disableEcdsa(eoa, address(impl));
         Keystore.ActorConfig memory selfCfg = keystore.getActorConfig(eoa, selfId);
         assertEq(selfCfg.authenticator, k1Authenticator);
         assertEq(selfCfg.scope, Scopes.OWNER);

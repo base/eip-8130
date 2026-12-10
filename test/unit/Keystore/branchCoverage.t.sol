@@ -36,6 +36,7 @@ contract KeystoreBranchCoverageTest is KeystoreTest {
 
         uint48 expiry = uint48(block.timestamp + 1 hours);
         _applyLocal(eoaPk, eoa, _one(_authorizeUpdate(selfId, k1Authenticator, Scopes.OPERATOR, expiry)));
+        _disableEcdsa(eoa, address(0xD1));
 
         assertEq(keystore.getActorConfig(eoa, selfId).authenticator, k1Authenticator);
 

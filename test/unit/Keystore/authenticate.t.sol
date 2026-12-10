@@ -3,6 +3,7 @@ pragma solidity ^0.8.30;
 
 import {Keystore} from "../../../src/Keystore.sol";
 import {Scopes} from "../../../src/libraries/Scopes.sol";
+import {KeystoreHarness} from "../../lib/KeystoreHarness.sol";
 import {KeystoreTest} from "../../lib/KeystoreTest.sol";
 
 /// @notice Branch-complete, fuzzed test suite for {Keystore.authenticateActor}, {Keystore.validateSignature},
@@ -141,28 +142,58 @@ contract AuthenticateTest is KeystoreTest {
         keystore.authenticateActor(account, hash, _buildK1Auth(actorPk, hash));
     }
 
-    /// @notice After revoking self-actorId, FLAG_DEFAULT_EOA_REVOKED is permanently set and self K1 fails.
-    function test_authenticateActor_revert_defaultEoaRevoked_afterSelfRevoke(uint256 eoaSeed, bytes32 hash) public {
+    /// @notice Revoking the self-actorId does not retire the native key: the implicit OWNER path stays live while the
+    ///         account has no code or an ECDSA-enabled EIP-7702 delegation.
+    function test_authenticateActor_success_selfRevokeKeepsImplicitKey(uint256 eoaSeed, bytes32 hash) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
         bytes32 selfActorId = bytes32(uint256(uint160(eoa)));
 
         _revokeActor(eoa, eoaPk, selfActorId);
+        assertEq(keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash)), selfActorId);
 
-        assertTrue((keystore.getAccountState(eoa).flags & keystore.FLAG_DEFAULT_EOA_REVOKED()) != 0);
+        _delegate(eoa, address(0xD1));
+        assertEq(keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash)), selfActorId);
+        assertEq(keystore.getActorConfig(eoa, selfActorId).scope, Scopes.OWNER);
+    }
+
+    /// @notice EIP-7851 `0xef0101` (ECDSA disabled) closes the implicit path; with no explicit record, self K1 fails.
+    function test_authenticateActor_revert_defaultEoaRevoked_ecdsaDisabled(uint256 eoaSeed, bytes32 hash) public {
+        uint256 eoaPk = _boundK1Pk(eoaSeed);
+        address eoa = vm.addr(eoaPk);
+
+        _disableEcdsa(eoa, address(0xD1));
+
+        assertEq(keystore.getActorConfig(eoa, bytes32(uint256(uint160(eoa)))).authenticator, address(0));
         vm.expectRevert(Keystore.DefaultEoaRevoked.selector);
         keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
     }
 
-    /// @notice Re-authorizing self-actorId to a non-K1 authenticator sets FLAG_DEFAULT_EOA_REVOKED so self K1 fails.
+    /// @notice Any non-delegation code closes the implicit path (EIP-3607 analog), so a key colliding with a contract
+    ///         address gains nothing.
+    function test_authenticateActor_revert_defaultEoaRevoked_contractCode(uint256 eoaSeed, bytes32 hash) public {
+        uint256 eoaPk = _boundK1Pk(eoaSeed);
+        address eoa = vm.addr(eoaPk);
+
+        vm.etch(eoa, hex"6000");
+        vm.expectRevert(Keystore.DefaultEoaRevoked.selector);
+        keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
+
+        KeystoreHarness(address(keystore)).simulateCode(eoa, 23, 0xef0102);
+        vm.expectRevert(Keystore.DefaultEoaRevoked.selector);
+        keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
+    }
+
+    /// @notice A non-K1 self-actor record applies once ECDSA is disabled, and the native key no longer authenticates.
     function test_authenticateActor_revert_selfNonK1AuthRejectsK1(uint256 eoaSeed, bytes32 hash) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
         bytes32 selfActorId = bytes32(uint256(uint160(eoa)));
 
         _authorizeActorWithScope(eoa, eoaPk, selfActorId, address(p256Authenticator), Scopes.OWNER);
+        _disableEcdsa(eoa, address(0xD1));
 
-        assertTrue((keystore.getAccountState(eoa).flags & keystore.FLAG_DEFAULT_EOA_REVOKED()) != 0);
+        assertEq(keystore.getActorConfig(eoa, selfActorId).authenticator, address(p256Authenticator));
         vm.expectRevert(Keystore.DefaultEoaRevoked.selector);
         keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash));
     }
@@ -310,9 +341,8 @@ contract AuthenticateTest is KeystoreTest {
         assertEq(keystore.getActorConfig(account, outId).scope, scope);
     }
 
-    /// @notice Downgrading an EOA's self-actorId moves it into `_actors`, permanently sets FLAG_DEFAULT_EOA_REVOKED,
-    ///         and returns the downgraded scope.
-    function test_authenticateActor_success_selfDowngradeSetsPermanentFlag(
+    /// @notice After EIP-7851 disables ECDSA, an explicit downgraded self-actor authenticates with its own scope.
+    function test_authenticateActor_success_selfDowngradeAfterEcdsaDisabled(
         uint256 eoaSeed,
         uint48 expirySeed,
         bytes32 hash
@@ -323,8 +353,8 @@ contract AuthenticateTest is KeystoreTest {
         uint48 expiry = uint48(bound(uint256(expirySeed), block.timestamp + 1, uint256(type(uint48).max) - 1));
 
         _authorizeActorWithExpiry(eoa, eoaPk, selfId, k1Authenticator, Scopes.OPERATOR, expiry);
+        _disableEcdsa(eoa, address(0xD1));
 
-        assertTrue((keystore.getAccountState(eoa).flags & keystore.FLAG_DEFAULT_EOA_REVOKED()) != 0);
         assertEq(keystore.authenticateActor(eoa, hash, _buildK1Auth(eoaPk, hash)), selfId);
         assertEq(keystore.getActorConfig(eoa, selfId).scope, Scopes.OPERATOR);
         assertEq(keystore.getActorConfig(eoa, selfId).expiry, expiry);
@@ -421,7 +451,10 @@ contract AuthenticateTest is KeystoreTest {
 
         assertFalse(_isActor(eoa, randomActorId));
 
+        // Revoking does not retire the native key; disabling ECDSA does.
         _revokeActor(eoa, eoaPk, selfId);
+        assertTrue(_isActor(eoa, selfId));
+        _disableEcdsa(eoa, address(0xD1));
         assertFalse(_isActor(eoa, selfId));
     }
 }

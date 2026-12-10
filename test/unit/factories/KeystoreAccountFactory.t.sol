@@ -38,7 +38,7 @@ contract KeystoreAccountFactoryTest is KeystoreTest {
         Keystore.AccountState memory st = keystore.getAccountState(deployed);
         assertEq(st.localSequence, 0);
         assertEq(st.multichainSequence, 0);
-        assertEq(st.flags, keystore.FLAG_DEFAULT_EOA_REVOKED());
+        assertEq(st.flags, keystore.FLAG_INITIALIZED());
         assertEq(keystore.getActorConfig(deployed, actors[0].actorId).scope, Scopes.OWNER);
     }
 

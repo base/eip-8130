@@ -64,12 +64,12 @@ contract Keystore {
     /// @notice Per-account packed state: both monotonic change counters and account flags.
     ///
     /// @dev Packed into a single storage slot; layout is normative:
-    ///      multichainSequence(8) ‖ localSequence(8) ‖ flags(1) ‖ reserved(15) = 32 bytes.
+    ///      multichainSequence (bits 0..63) | localSequence (bits 64..127) | flags (bits 128..135), rest reserved.
     ///      An account has Keystore state (is "initialized") iff any field is non-zero.
     struct AccountState {
         uint64 multichainSequence; // 8 bytes – monotonic Multichain (chainId 0) counter
         uint64 localSequence; // 8 bytes – monotonic Local (block.chainid) counter
-        uint8 flags; // 1 byte  – bit 0: FLAG_DEFAULT_EOA_REVOKED; bits 1–7 reserved, MUST stay zero
+        uint8 flags; // 1 byte  – bit 0: FLAG_INITIALIZED; bits 1–7 reserved, MUST stay zero
         // 15 bytes reserved; MUST stay zero.
     }
 
@@ -118,12 +118,15 @@ contract Keystore {
     ///         address(0) is reserved as the empty-slot sentinel and is never a valid authenticator.
     address public constant K1_AUTHENTICATOR = address(1);
 
-    /// @notice One-way AccountState.flags bit: disables the implicit EOA self-actor path and, on chains that
-    ///         enshrine EIP-8130, permanently retires legacy transaction types (Types 0–4) and EIP-7702
-    ///         authorization tuples signed by the account's native secp256k1 key.
-    ///         Set on {initializeAccount}, {importAccount}, and any authorize/revoke touching the self-actorId.
-    ///         Once set, this bit is never cleared.
-    uint8 public constant FLAG_DEFAULT_EOA_REVOKED = 0x01;
+    /// @notice One-way AccountState.flags bit set by {initializeAccount} and {importAccount}, closing both.
+    ///         Never cleared.
+    uint8 public constant FLAG_INITIALIZED = 0x01;
+
+    /// @dev EIP-7702 ECDSA-enabled delegation indicator prefix (`0xef0100 || delegate`, 23 bytes).
+    bytes3 internal constant DELEGATION_PREFIX = 0xef0100;
+
+    /// @dev Length of an EIP-7702 / EIP-7851 delegation indicator.
+    uint256 internal constant DELEGATION_LENGTH = 23;
 
     /// @dev secp256k1 half-order (n/2) for EIP-2 low-s canonical signature enforcement.
     uint256 internal constant SECP256K1_HALF_ORDER = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
@@ -217,7 +220,8 @@ contract Keystore {
     /// @notice A secp256k1 signature was malformed, non-canonical (v / high-s), or failed ecrecover.
     error InvalidSignature();
 
-    /// @notice The account's implicit EOA key has been revoked and no explicit K1 self-actor is registered.
+    /// @notice The account's implicit EOA key is inactive (ECDSA disabled or contract code) and no explicit K1
+    ///         self-actor is registered.
     error DefaultEoaRevoked();
 
     /// @notice The signature envelope's leading byte is not a recognized {SignatureType}.
@@ -258,7 +262,7 @@ contract Keystore {
     ///      - `!_isInitialized(msg.sender)` enforces one-time initialization.
     ///      External factories MUST commit `initialActors` into their CREATE2 `initCode` (or salt) so the account
     ///      address cryptographically binds its bootstrap authority across every chain.
-    ///      Sets {FLAG_DEFAULT_EOA_REVOKED}. Initial actors already expired at initialization are not written.
+    ///      Sets {FLAG_INITIALIZED}. Initial actors already expired at initialization are not written.
     ///
     /// @param initialActors Bootstrap actors, strictly ascending by `actorId`, each with a non-zero authenticator.
     function initializeAccount(InitialActor[] calldata initialActors) external nonZeroAccount(msg.sender) {
@@ -269,7 +273,7 @@ contract Keystore {
 
         _validateInitialActors(initialActors);
 
-        _accountState[account].flags = FLAG_DEFAULT_EOA_REVOKED;
+        _accountState[account].flags = FLAG_INITIALIZED;
         _initializeActors(account, initialActors);
         emit AccountInitialized(account);
     }
@@ -279,7 +283,8 @@ contract Keystore {
     /// @dev Calls {IKeystoreImport.confirmKeystoreImport} via `STATICCALL` on `msg.sender`, validates the returned
     ///      actor set (failing with its specific validation error before digest mismatch), and installs it only
     ///      when `digest == computeImportDigest(msg.sender, actors)`.
-    ///      Sets {FLAG_DEFAULT_EOA_REVOKED}. Imported actors already expired at import are not written.
+    ///      Sets {FLAG_INITIALIZED}. Imported actors already expired at import are not written. Importing does not
+    ///      retire an EIP-7702 EOA's native key; that is EIP-7851's `0xef0101` delegation.
     function importAccount() external nonZeroAccount(msg.sender) {
         address account = msg.sender;
         if (_isInitialized(account)) revert AlreadyInitialized();
@@ -293,7 +298,7 @@ contract Keystore {
 
         if (digest != computeImportDigest(account, actors)) revert ImportNotConfirmed();
 
-        _accountState[account].flags = FLAG_DEFAULT_EOA_REVOKED;
+        _accountState[account].flags = FLAG_INITIALIZED;
         _initializeActors(account, actors);
         emit AccountImported(account);
     }
@@ -441,7 +446,7 @@ contract Keystore {
 
     /// @notice Returns the live {ActorConfig} for `(account, actorId)`, or all-zero if unknown, revoked, or expired.
     function getActorConfig(address account, bytes32 actorId) external view returns (ActorConfig memory) {
-        if (actorId == _selfActorId(account) && (_accountState[account].flags & FLAG_DEFAULT_EOA_REVOKED == 0)) {
+        if (actorId == _selfActorId(account) && _isEoaKeyActive(account)) {
             return ActorConfig({authenticator: K1_AUTHENTICATOR, expiry: 0, scope: Scopes.OWNER});
         }
         ActorConfig memory config = _actors[actorId][account];
@@ -460,8 +465,8 @@ contract Keystore {
     // INTERNAL FUNCTIONS
     // ≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡≡
 
-    /// @dev Every Keystore write either sets {FLAG_DEFAULT_EOA_REVOKED} ({initializeAccount}, {importAccount}, any
-    ///      self-actor write) or advances a sequence ({applySignedAccountChanges}); neither is ever undone.
+    /// @dev Every Keystore write either sets {FLAG_INITIALIZED} ({initializeAccount}, {importAccount}) or advances
+    ///      a sequence ({applySignedAccountChanges}); neither is ever undone.
     function _isInitialized(address account) private view returns (bool) {
         AccountState memory st = _accountState[account];
         return st.flags != 0 || st.localSequence != 0 || st.multichainSequence != 0;
@@ -500,10 +505,6 @@ contract Keystore {
     }
 
     function _authorizeActor(address account, bytes32 actorId, ActorConfig memory config) private {
-        // Any explicit write to self permanently moves self off the implicit EOA path onto _actors.
-        if (actorId == _selfActorId(account)) {
-            _accountState[account].flags |= FLAG_DEFAULT_EOA_REVOKED;
-        }
         _actors[actorId][account] = config;
         emit ActorAuthorized(
             account, actorId, abi.encodePacked(config.authenticator, config.expiry, config.scope, bytes5(0))
@@ -511,20 +512,28 @@ contract Keystore {
     }
 
     function _revokeActor(address account, bytes32 actorId) private {
-        if (!_isAuthorized(account, actorId)) return;
+        if (_actors[actorId][account].authenticator == address(0)) return;
         delete _actors[actorId][account];
-        if (actorId == _selfActorId(account)) {
-            _accountState[account].flags |= FLAG_DEFAULT_EOA_REVOKED;
-        }
         emit ActorRevoked(account, actorId);
     }
 
-    function _isAuthorized(address account, bytes32 actorId) private view returns (bool) {
-        if (_actors[actorId][account].authenticator != address(0)) return true;
-        if (actorId == _selfActorId(account)) {
-            return (_accountState[account].flags & FLAG_DEFAULT_EOA_REVOKED) == 0;
+    /// @dev The implicit EOA self-actor is live iff the account's code is empty or an ECDSA-enabled EIP-7702
+    ///      delegation. EIP-7851's `0xef0101` (ECDSA disabled) and any contract code close it, mirroring EIP-3607.
+    function _isEoaKeyActive(address account) private view returns (bool) {
+        (uint256 size, bytes3 prefix) = _codePrefix(account);
+        if (size == 0) return true;
+        return size == DELEGATION_LENGTH && prefix == DELEGATION_PREFIX;
+    }
+
+    /// @dev Raw code length and first three bytes of `account` (the delegation indicator itself, not its target).
+    function _codePrefix(address account) internal view virtual returns (uint256 size, bytes3 prefix) {
+        size = account.code.length;
+        if (size < 3) return (size, prefix);
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            extcodecopy(account, ptr, 0, 3)
+            prefix := mload(ptr)
         }
-        return false;
     }
 
     function _validateInitialActors(InitialActor[] memory initialActors) private pure {
@@ -569,7 +578,7 @@ contract Keystore {
         address recovered = _recoverSigner(hash, data);
         if (recovered == address(0)) revert InvalidSignature();
 
-        if (recovered == account && (_accountState[account].flags & FLAG_DEFAULT_EOA_REVOKED == 0)) {
+        if (recovered == account && _isEoaKeyActive(account)) {
             return (_selfActorId(account), Scopes.OWNER);
         }
 

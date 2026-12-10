@@ -175,14 +175,14 @@ contract InitializeAccountTest is KeystoreTest {
         Keystore.AccountState memory state = keystore.getAccountState(address(account));
         assertEq(state.localSequence, 0);
         assertEq(state.multichainSequence, 0);
-        assertEq(state.flags, keystore.FLAG_DEFAULT_EOA_REVOKED());
+        assertEq(state.flags, keystore.FLAG_INITIALIZED());
 
         Keystore.ActorConfig memory cfg = keystore.getActorConfig(address(account), actorId);
         assertEq(cfg.authenticator, k1Authenticator);
         assertEq(cfg.scope, Scopes.OWNER);
         assertEq(cfg.expiry, 0);
 
-        // Self-actor is disabled because FLAG_DEFAULT_EOA_REVOKED is set.
+        // The implicit self-actor is closed because the account has contract code.
         assertFalse(_isActor(address(account), bytes32(uint256(uint160(address(account))))));
     }
 

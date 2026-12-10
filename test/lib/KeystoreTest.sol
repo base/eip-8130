@@ -17,6 +17,7 @@ import {WebAuthnAuthenticator} from "../../src/authenticators/WebAuthnAuthentica
 import {KeystoreAccountFactory} from "../../src/factories/KeystoreAccountFactory.sol";
 import {IAuthenticator} from "../../src/interfaces/IAuthenticator.sol";
 import {Scopes} from "../../src/libraries/Scopes.sol";
+import {KeystoreHarness} from "./KeystoreHarness.sol";
 
 contract KeystoreTest is Test {
     Keystore public keystore;
@@ -32,7 +33,7 @@ contract KeystoreTest is Test {
     address public constant ENTRY_POINT = address(0xEEEE);
 
     function setUp() public virtual {
-        keystore = new Keystore();
+        keystore = new KeystoreHarness();
         k1Authenticator = keystore.K1_AUTHENTICATOR();
         p256Authenticator = IAuthenticator(new P256Authenticator());
         webAuthnAuthenticator = IAuthenticator(new WebAuthnAuthenticator());
@@ -60,6 +61,19 @@ contract KeystoreTest is Test {
         Keystore.ActorUpdate memory u = DefaultAccount(payable(account)).grantActorUpdate(caller, grant, expiry);
         _applyLocal(_ownerPk[account], account, _one(u));
         grantId = u.actorId;
+    }
+
+    // ── EIP-7702 / EIP-7851 delegation helpers ──
+
+    function _delegate(address eoa, address target) internal {
+        vm.etch(eoa, abi.encodePacked(hex"ef0100", target));
+    }
+
+    /// @dev EIP-7851 ECDSA-disabled delegation (`SETSELFDELEGATE` result). The test EVM rejects `0xef0101` code, so the
+    ///      Keystore harness simulates the designator; execution through `target` is not needed by these tests.
+    function _disableEcdsa(address eoa, address target) internal {
+        target;
+        KeystoreHarness(address(keystore)).simulateCode(eoa, 23, 0xef0101);
     }
 
     // ── Bytecode helpers ──

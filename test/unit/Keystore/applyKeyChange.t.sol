@@ -109,25 +109,21 @@ contract ApplyActorUpdateTest is KeystoreTest {
         assertEq(cfg.expiry, 0);
     }
 
-    /// @notice Touching selfActorId on a fresh EOA permanently sets FLAG_DEFAULT_EOA_REVOKED, even if re-authorized as
-    ///         OWNER under K1_AUTHENTICATOR! Legacy EOA tx types remain retired forever on enshrined chains.
-    function test_selfActorUpdate_permanentlySetsDefaultEoaRevokedFlag(uint256 eoaSeed) public {
+    /// @notice An explicit self-actor record sets no flag and does not override the implicit OWNER key while ECDSA is
+    ///         enabled; it takes effect once EIP-7851 disables ECDSA.
+    function test_selfActorUpdate_effectiveOnlyAfterEcdsaDisabled(uint256 eoaSeed) public {
         uint256 eoaPk = _boundK1Pk(eoaSeed);
         address eoa = vm.addr(eoaPk);
         bytes32 selfId = bytes32(uint256(uint160(eoa)));
 
+        _applyLocal(eoaPk, eoa, _one(_authorizeUpdate(selfId, k1Authenticator, Scopes.OPERATOR, 0)));
         assertEq(keystore.getAccountState(eoa).flags, 0);
+        assertEq(keystore.getActorConfig(eoa, selfId).scope, Scopes.OWNER);
 
-        // Authorize selfId explicitly as OWNER under K1_AUTHENTICATOR: permanently sets FLAG_DEFAULT_EOA_REVOKED.
-        _applyLocal(eoaPk, eoa, _one(_authorizeUpdate(selfId, k1Authenticator, Scopes.OWNER, 0)));
-
-        Keystore.AccountState memory st = keystore.getAccountState(eoa);
-        assertTrue((st.flags & keystore.FLAG_DEFAULT_EOA_REVOKED()) != 0);
-
-        // Self key still authenticates via `_actors[selfId][eoa]`!
+        _disableEcdsa(eoa, address(0xD1));
         Keystore.ActorConfig memory cfg = keystore.getActorConfig(eoa, selfId);
         assertEq(cfg.authenticator, k1Authenticator);
-        assertEq(cfg.scope, Scopes.OWNER);
+        assertEq(cfg.scope, Scopes.OPERATOR);
     }
 
     /// @notice Authorize emits ActorAuthorized; revoke emits ActorRevoked (and revoking empty slot emits nothing).
