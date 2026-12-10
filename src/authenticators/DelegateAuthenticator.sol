@@ -6,25 +6,35 @@ import {IAuthenticator} from "../interfaces/IAuthenticator.sol";
 import {ActorId} from "../libraries/ActorId.sol";
 
 /// @notice Delegates authentication to another account's actor configuration; a single hop only.
-///         actorId = ActorId.fromAddress(delegate_address)
 ///
-///         Data layout: delegate_address (20) || nested_authenticator (20) || nested_data
+///         The returned actorId encodes the delegate account AND the capability mask the nested signer was required
+///         to hold on it: `mask(1) ‖ 11 zero bytes ‖ delegate(20)`. The registering account chooses which class of
+///         the delegate's actors it trusts simply by which {delegateActorId} it authorizes, and grants that actorId
+///         whatever scope it wants. E.g. `delegateActorId(B, Scopes.OPERATOR)` accepts any live OPERATOR on B, while
+///         `delegateActorId(B, Scopes.OWNER)` accepts only signers holding every key capability on B.
+///
+///         Because `mask != 0`, delegate actorIds never collide with right-aligned k1 actorIds.
+///
+///         Data layout: delegate_address (20) || mask (1) || nested_authenticator (20) || nested_data
 ///
 /// @author Coinbase
 contract DelegateAuthenticator is IAuthenticator {
     /// @notice The Keystore system contract used to validate the nested (delegate) signature.
     Keystore public immutable KEYSTORE;
 
-    /// @notice The auth data is shorter than the 40-byte delegate + nested-authenticator prefix.
+    /// @notice The auth data is shorter than the 41-byte delegate + mask + nested-authenticator prefix.
     error InvalidDataLength();
+
+    /// @notice The capability mask was zero.
+    error InvalidMask();
 
     /// @notice The nested authenticator points back to this contract; only one delegation hop is permitted.
     error RecursiveDelegation();
 
-    /// @notice The nested signer is not authorized to sign for the delegate account.
+    /// @notice The nested signer failed authentication, expired, or lacks a capability in `mask` on `delegate`.
     error InvalidNestedSignature();
 
-    /// @notice Deploys the authenticator bound to an Keystore instance.
+    /// @notice Deploys the authenticator bound to a Keystore instance.
     /// @param keystore Address of the Keystore system contract.
     constructor(address keystore) {
         KEYSTORE = Keystore(keystore);
@@ -32,31 +42,36 @@ contract DelegateAuthenticator is IAuthenticator {
 
     /// @notice Authenticates by delegating to another account's actor configuration; only one hop is permitted.
     ///
-    /// @dev Reverts with InvalidDataLength when `data` is shorter than 40 bytes.
-    /// @dev Reverts with RecursiveDelegation when the nested authenticator is this contract (recursive delegation
-    ///      is not permitted).
-    /// @dev Reverts with InvalidNestedSignature when the delegate account does not validate the nested signature.
-    ///
     /// @param hash The digest being authenticated.
-    /// @param data delegate address (20) then the nested auth blob (nested authenticator address then its data).
+    /// @param data delegate address (20), capability mask (1), then the nested auth blob (nested authenticator
+    ///        address then its data).
     ///
-    /// @return actorId The delegate's actorId, ActorId.fromAddress(delegate), when the nested signature is valid.
+    /// @return actorId {delegateActorId}`(delegate, mask)` when the nested signer holds every capability in `mask`.
     function authenticate(bytes32 hash, bytes calldata data) external view returns (bytes32 actorId) {
-        if (data.length < 40) revert InvalidDataLength();
+        if (data.length < 41) revert InvalidDataLength();
         address delegate = address(bytes20(data[:20]));
-        bytes calldata nestedAuth = data[20:];
+        uint8 mask = uint8(data[20]);
+        if (mask == 0) revert InvalidMask();
+        bytes calldata nestedAuth = data[21:];
 
-        actorId = ActorId.fromAddress(delegate);
+        // Prevent recursive delegation (only 1 hop permitted).
+        if (address(bytes20(nestedAuth[:20])) == address(this)) revert RecursiveDelegation();
 
-        // Prevent recursive delegation (only 1 hop permitted)
-        address nestedAuthenticator = address(bytes20(nestedAuth[:20]));
-        if (nestedAuthenticator == address(this)) revert RecursiveDelegation();
-
-        // The nested actor MUST be the admin (scope == 0x00) of the delegate account.
-        try KEYSTORE.authenticateActor(delegate, hash, nestedAuth) returns (bytes32, uint16 nestedScope) {
-            if (nestedScope != 0) revert InvalidNestedSignature();
+        bytes32 nestedActorId;
+        try KEYSTORE.authenticateActor(delegate, hash, nestedAuth) returns (bytes32 id) {
+            nestedActorId = id;
         } catch {
             revert InvalidNestedSignature();
         }
+
+        uint8 nestedScope = KEYSTORE.getActorConfig(delegate, nestedActorId).scope;
+        if ((nestedScope & mask) != mask) revert InvalidNestedSignature();
+
+        return delegateActorId(delegate, mask);
+    }
+
+    /// @notice The actorId for `delegate`'s actors holding every capability in `mask`: `mask ‖ 0(11) ‖ delegate`.
+    function delegateActorId(address delegate, uint8 mask) public pure returns (bytes32) {
+        return bytes32(uint256(mask) << 248) | ActorId.fromAddress(delegate);
     }
 }
