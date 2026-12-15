@@ -3,65 +3,43 @@ pragma solidity ^0.8.30;
 
 import {Keystore} from "../../../src/Keystore.sol";
 import {DelegateAuthenticator} from "../../../src/authenticators/DelegateAuthenticator.sol";
-import {DefaultAccount} from "../../../src/accounts/DefaultAccount.sol";
+import {ThresholdAuthenticator} from "../../../src/authenticators/ThresholdAuthenticator.sol";
+import {ActorId} from "../../../src/libraries/ActorId.sol";
 import {Scopes} from "../../../src/libraries/Scopes.sol";
 import {KeystoreTest} from "../../lib/KeystoreTest.sol";
 
-/// @notice Fuzzed, branch-complete test suite for DelegateAuthenticator.authenticate.
-///
-///         Source data layout: delegate_address(20) ‖ nested_authenticator(20) ‖ nested_data.
-///         Guards, in source-execution order, each reverting with a custom error:
-///           1. InvalidDataLength       — data.length < 40
-///           2. RecursiveDelegation     — nestedAuthenticator == address(this) (blocks 1-hop recursion)
-///           3. InvalidNestedSignature  — the nested auth does not resolve to the admin actor on `delegate`
-///         On success returns actorId = bytes32(uint256(uint160(delegate))).
-///
-///         The delegate vouch requires the nested auth to resolve to the ADMIN actor on `delegate` (scope ==
-///         0x00). This admin-only requirement is enforced independently of the account's ERC-1271 check (via
-///         authenticateActor + an explicit scope == 0 check): an OPERATOR key can produce a valid
-///         ERC-1271 signature, but such a key must NOT be able to vouch as a delegate, so a non-admin nested
-///         actor reverts.
+/// @notice Unit tests for capability-masked 1-hop {DelegateAuthenticator}:
+///         - Nested signer holding every capability in `mask` on delegate B => returns `delegateActorId(B, mask)`
+///         - Zero mask, nested signer missing a capability in `mask`, expired nested actor, or recursive
+///           delegation => reverts
 contract DelegateAuthenticatorTest is KeystoreTest {
-    uint16 constant SCOPE_OPERATOR = Scopes.OPERATOR;
-    uint16 constant SCOPE_POLICY = Scopes.POLICY;
-    uint16 constant SCOPE_NONCE = Scopes.NONCE;
-    uint16 constant SCOPE_SELF_PAYER = Scopes.SELF_PAYER;
-    uint16 constant SCOPE_SPONSOR_PAYER = Scopes.SPONSOR_PAYER;
+    function setUp() public override {
+        super.setUp();
+        vm.warp(1_000_000);
+    }
 
-    // ── Guard 1: require(data.length >= 40) ──
+    function _data(address delegate, uint8 mask, bytes memory nestedAuth) internal pure returns (bytes memory) {
+        return abi.encodePacked(delegate, mask, nestedAuth);
+    }
 
-    /// @dev Any data shorter than 40 bytes reverts before the delegate/nested slices are read.
-    ///      Fuzzes the full [0,39] length range (including the 39-byte boundary) and the byte content.
-    function test_authenticate_revert_dataTooShort(bytes32 hash, uint256 lenSeed, uint256 fillSeed) public {
-        uint256 len = bound(lenSeed, 0, 39);
-        bytes memory data = new bytes(len);
-        for (uint256 i; i < len; i++) {
-            data[i] = bytes1(uint8(uint256(keccak256(abi.encode(fillSeed, i)))));
-        }
-
+    function test_authenticate_revert_dataTooShort(bytes32 hash, uint256 lenSeed) public {
+        uint256 len = bound(lenSeed, 0, 40);
         vm.expectRevert(DelegateAuthenticator.InvalidDataLength.selector);
+        delegateAuthenticator.authenticate(hash, new bytes(len));
+    }
+
+    function test_authenticate_revert_zeroMask(address delegate, bytes32 hash, bytes calldata tail) public {
+        bytes memory data = _data(delegate, 0, abi.encodePacked(k1Authenticator, tail));
+        vm.expectRevert(DelegateAuthenticator.InvalidMask.selector);
         delegateAuthenticator.authenticate(hash, data);
     }
 
-    // ── Guard 2: require(nestedAuthenticator != address(this)) — 1-hop recursion block ──
-
-    /// @dev A nested authenticator equal to the DelegateAuthenticator itself is rejected regardless of
-    ///      delegate address or trailing nested data (data is >= 40 bytes so guard 1 passes first).
-    function test_authenticate_revert_selfNestedAuthenticator(address delegate, bytes32 hash, bytes calldata tail)
-        public
-    {
-        address self = address(delegateAuthenticator);
-        bytes memory data = abi.encodePacked(delegate, self, tail);
-        assertGe(data.length, 40);
-
+    function test_authenticate_revert_recursiveDelegation(address delegate, bytes32 hash, bytes calldata tail) public {
+        bytes memory data = _data(delegate, Scopes.OPERATOR, abi.encodePacked(address(delegateAuthenticator), tail));
         vm.expectRevert(DelegateAuthenticator.RecursiveDelegation.selector);
         delegateAuthenticator.authenticate(hash, data);
     }
 
-    // ── Guard 3: nested actor must be admin (authenticateActor + scope == 0, decoupled from verifySignature) ──
-
-    /// @dev A well-formed k1 nested auth whose recovered signer is not an actor on the delegate account
-    ///      makes authenticateActor revert (caught) so the delegate vouch reverts InvalidNestedSignature.
     function test_authenticate_revert_invalidNestedSignature(uint256 ownerSeed, uint256 wrongSeed, bytes32 hash)
         public
     {
@@ -70,131 +48,151 @@ contract DelegateAuthenticatorTest is KeystoreTest {
         vm.assume(vm.addr(ownerPk) != vm.addr(wrongPk));
 
         (address delegateAccount,) = _createK1Account(ownerPk);
-
-        // Signature by a key that is not authorized on the delegate account.
-        bytes memory nestedAuth = abi.encodePacked(k1Authenticator, _signDigest(wrongPk, hash));
-        bytes memory data = abi.encodePacked(delegateAccount, nestedAuth);
+        bytes memory data = _data(delegateAccount, Scopes.OPERATOR, _buildK1Auth(wrongPk, hash));
 
         vm.expectRevert(DelegateAuthenticator.InvalidNestedSignature.selector);
         delegateAuthenticator.authenticate(hash, data);
     }
 
-    /// @dev The nested signature is valid for account A's owner, but the delegate passed is account B, where
-    ///      that signer is not an actor. Confirms the delegate address scopes verification: authenticateActor
-    ///      reverts (caught) and guard 3 reverts InvalidNestedSignature.
-    function test_authenticate_revert_delegateMismatch(uint256 ownerASeed, uint256 ownerBSeed, bytes32 hash) public {
-        uint256 ownerAPk = _boundK1Pk(ownerASeed);
-        uint256 ownerBPk = _boundK1Pk(ownerBSeed);
-        vm.assume(vm.addr(ownerAPk) != vm.addr(ownerBPk));
-
-        (address accountA,) = _createK1AccountWithSalt(ownerAPk, bytes32(uint256(1)));
-        (address accountB,) = _createK1AccountWithSalt(ownerBPk, bytes32(uint256(2)));
-        vm.assume(accountA != accountB);
-
-        // Valid owner-A signature, but delegate = account B (owner A is not an actor on B).
-        bytes memory nestedAuth = abi.encodePacked(k1Authenticator, _signDigest(ownerAPk, hash));
-        bytes memory data = abi.encodePacked(accountB, nestedAuth);
-
-        vm.expectRevert(DelegateAuthenticator.InvalidNestedSignature.selector);
-        delegateAuthenticator.authenticate(hash, data);
-    }
-
-    /// @dev A nested signer that is a live actor on the delegate account but holds any non-zero (non-admin) scope
-    ///      is rejected: the delegate vouch requires admin (scope == 0x00) and guard 3 reverts.
-    function test_authenticate_revert_nestedSignerIsScoped(
-        uint256 ownerSeed,
-        uint256 signerSeed,
-        uint8 scopeSeed,
-        bytes32 hash
-    ) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 signerPk = _boundK1Pk(signerSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(signerPk));
-
-        // Any non-zero scope → non-admin → the delegate vouch must revert. Clear POLICY so the scoped actor
-        // needs no policyData at authorization time.
-        uint16 scope = uint16(bound(uint256(scopeSeed), 1, 255)) & ~SCOPE_POLICY;
-        vm.assume(scope != 0);
-
-        (address delegateAccount,) = _createK1Account(ownerPk);
-        _authorizeScopedK1Actor(delegateAccount, ownerPk, signerPk, scope);
-
-        bytes memory nestedAuth = abi.encodePacked(k1Authenticator, _signDigest(signerPk, hash));
-        bytes memory data = abi.encodePacked(delegateAccount, nestedAuth);
-
-        vm.expectRevert(DelegateAuthenticator.InvalidNestedSignature.selector);
-        delegateAuthenticator.authenticate(hash, data);
-    }
-
-    /// @dev Regression guard for the operational/admin decoupling: an OPERATOR nested actor on the
-    ///      delegate account CAN satisfy the account's ERC-1271 (it is operational), yet it MUST NOT satisfy the
-    ///      delegate vouch, which stays admin-only. Asserts ERC-1271 validates for the actor, then the vouch reverts.
-    function test_authenticate_revert_operationalSenderCannotVouch(uint256 ownerSeed, uint256 signerSeed, bytes32 hash)
+    /// @notice A PAYER-only nested actor on B does not satisfy an OPERATOR mask.
+    function test_authenticate_revert_nestedScopeMissingMaskBit(uint256 ownerSeed, uint256 spSeed, bytes32 hash)
         public
     {
         uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 signerPk = _boundK1Pk(signerSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(signerPk));
+        uint256 spPk = _boundK1Pk(spSeed);
+        vm.assume(vm.addr(ownerPk) != vm.addr(spPk));
 
         (address delegateAccount,) = _createK1Account(ownerPk);
-        vm.assume(vm.addr(signerPk) != delegateAccount);
-        _authorizeScopedK1Actor(delegateAccount, ownerPk, signerPk, SCOPE_OPERATOR);
-
-        bytes memory nestedAuth = abi.encodePacked(k1Authenticator, _signDigest(signerPk, hash));
-
-        // The account's ERC-1271 accepts a local envelope over replaySafeHash. (nestedAuth, over the raw hash, is
-        // for the vouch below.)
-        bytes memory wrappedAuth =
-            _wrapLocal(_buildK1Auth(signerPk, keystore.replaySafeHash(delegateAccount, block.chainid, hash)));
-        assertEq(DefaultAccount(payable(delegateAccount)).isValidSignature(hash, wrappedAuth), bytes4(0x1626ba7e));
-
-        // But it cannot vouch as a delegate — the nested check stays admin-only.
-        bytes memory data = abi.encodePacked(delegateAccount, nestedAuth);
-        vm.expectRevert(DelegateAuthenticator.InvalidNestedSignature.selector);
-        delegateAuthenticator.authenticate(hash, data);
-    }
-
-    // ── Happy paths ──
-
-    /// @dev An unrestricted (scope 0x00) initial owner is admin, so the delegate vouch succeeds;
-    ///      authenticate returns actorId = bytes32(uint256(uint160(delegate))).
-    function test_authenticate_success_unrestrictedNestedSigner(uint256 ownerSeed, bytes32 hash) public {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        (address delegateAccount,) = _createK1Account(ownerPk);
-
-        bytes memory nestedAuth = abi.encodePacked(k1Authenticator, _signDigest(ownerPk, hash));
-        bytes memory data = abi.encodePacked(delegateAccount, nestedAuth);
-
-        bytes32 actorId = delegateAuthenticator.authenticate(hash, data);
-        assertEq(actorId, bytes32(uint256(uint160(delegateAccount))));
-    }
-
-    /// @dev The SCOPE_SPONSOR_PAYER bit (0x10) does not grant signing: a nested actor holding only it is non-admin
-    ///      (and cannot produce a valid ERC-1271 signature), so the delegate vouch reverts.
-    function test_authenticate_revert_sponsorPayerBitCannotSign(uint256 ownerSeed, uint256 signerSeed, bytes32 hash)
-        public
-    {
-        uint256 ownerPk = _boundK1Pk(ownerSeed);
-        uint256 signerPk = _boundK1Pk(signerSeed);
-        vm.assume(vm.addr(ownerPk) != vm.addr(signerPk));
-
-        (address delegateAccount,) = _createK1Account(ownerPk);
-        _authorizeScopedK1Actor(delegateAccount, ownerPk, signerPk, SCOPE_SPONSOR_PAYER);
-
-        bytes memory nestedAuth = abi.encodePacked(k1Authenticator, _signDigest(signerPk, hash));
-        bytes memory data = abi.encodePacked(delegateAccount, nestedAuth);
-
-        vm.expectRevert(DelegateAuthenticator.InvalidNestedSignature.selector);
-        delegateAuthenticator.authenticate(hash, data);
-    }
-
-    // ── Helpers ──
-
-    /// @dev Authorizes a new K1 actor (`newPk`) with `scope` on `account`, signed by the unrestricted owner
-    ///      (`ownerPk`). Granted UNBOUNDED (the new "no expiry") on a sequenced local batch via the harness helper.
-    function _authorizeScopedK1Actor(address account, uint256 ownerPk, uint256 newPk, uint16 scope) internal {
         _authorizeActorWithScope(
-            account, ownerPk, bytes32(uint256(uint160(vm.addr(newPk)))), address(k1Authenticator), scope
+            delegateAccount, ownerPk, bytes32(uint256(uint160(vm.addr(spPk)))), k1Authenticator, Scopes.PAYER
+        );
+
+        bytes memory data = _data(delegateAccount, Scopes.OPERATOR, _buildK1Auth(spPk, hash));
+        vm.expectRevert(DelegateAuthenticator.InvalidNestedSignature.selector);
+        delegateAuthenticator.authenticate(hash, data);
+
+        // The same signer satisfies a PAYER mask.
+        data = _data(delegateAccount, Scopes.PAYER, _buildK1Auth(spPk, hash));
+        assertEq(
+            delegateAuthenticator.authenticate(hash, data),
+            delegateAuthenticator.delegateActorId(delegateAccount, Scopes.PAYER)
+        );
+    }
+
+    /// @notice Expired nested OPERATOR actor on B is rejected: the Keystore treats it as unregistered.
+    function test_authenticate_revert_expiredNestedOperator(uint256 ownerSeed, uint256 opSeed, bytes32 hash) public {
+        uint256 ownerPk = _boundK1Pk(ownerSeed);
+        uint256 opPk = _boundK1Pk(opSeed);
+        vm.assume(vm.addr(ownerPk) != vm.addr(opPk));
+
+        (address delegateAccount,) = _createK1Account(ownerPk);
+        uint48 exp = uint48(block.timestamp + 100);
+        _authorizeActorWithExpiry(
+            delegateAccount, ownerPk, bytes32(uint256(uint160(vm.addr(opPk)))), k1Authenticator, Scopes.OPERATOR, exp
+        );
+
+        bytes memory data = _data(delegateAccount, Scopes.OPERATOR, _buildK1Auth(opPk, hash));
+        assertEq(
+            delegateAuthenticator.authenticate(hash, data),
+            delegateAuthenticator.delegateActorId(delegateAccount, Scopes.OPERATOR)
+        );
+
+        vm.warp(uint256(exp) + 1);
+        vm.expectRevert(DelegateAuthenticator.InvalidNestedSignature.selector);
+        delegateAuthenticator.authenticate(hash, data);
+    }
+
+    /// @notice Mask isolation: A grants `delegateActorId(B, OWNER)` OWNER scope and `delegateActorId(B, OPERATOR)`
+    ///         only OPERATOR scope. B's owner can use either class; B's operator can only reach the OPERATOR class.
+    function test_authenticate_maskedDelegationEndToEnd(uint256 bOwnerSeed, uint256 bOpSeed, bytes32 hash) public {
+        uint256 bOwnerPk = _boundK1Pk(bOwnerSeed);
+        uint256 bOpPk = _boundK1Pk(bOpSeed);
+        vm.assume(vm.addr(bOwnerPk) != vm.addr(bOpPk));
+
+        (address accountB,) = _createK1Account(bOwnerPk);
+        _authorizeActorWithScope(
+            accountB, bOwnerPk, bytes32(uint256(uint160(vm.addr(bOpPk)))), k1Authenticator, Scopes.OPERATOR
+        );
+
+        uint256 aOwnerPk = 0xAA01;
+        (address accountA,) = _createK1Account(aOwnerPk);
+        bytes32 ownerClass = delegateAuthenticator.delegateActorId(accountB, Scopes.OWNER);
+        bytes32 operatorClass = delegateAuthenticator.delegateActorId(accountB, Scopes.OPERATOR);
+        _authorizeActorWithScope(accountA, aOwnerPk, ownerClass, address(delegateAuthenticator), Scopes.OWNER);
+        _authorizeActorWithScope(accountA, aOwnerPk, operatorClass, address(delegateAuthenticator), Scopes.OPERATOR);
+
+        // B's owner authenticates on A with OWNER scope through the OWNER class.
+        bytes memory ownerAuth = abi.encodePacked(
+            address(delegateAuthenticator), _data(accountB, Scopes.OWNER, _buildK1Auth(bOwnerPk, hash))
+        );
+        bytes32 id1 = keystore.authenticateActor(accountA, hash, ownerAuth);
+        assertEq(id1, ownerClass);
+        assertEq(keystore.getActorConfig(accountA, id1).scope, Scopes.OWNER);
+
+        // B's operator authenticates on A with OPERATOR scope through the OPERATOR class.
+        bytes memory opAuth = abi.encodePacked(
+            address(delegateAuthenticator), _data(accountB, Scopes.OPERATOR, _buildK1Auth(bOpPk, hash))
+        );
+        bytes32 id2 = keystore.authenticateActor(accountA, hash, opAuth);
+        assertEq(id2, operatorClass);
+        assertEq(keystore.getActorConfig(accountA, id2).scope, Scopes.OPERATOR);
+
+        // B's operator cannot claim the OWNER class.
+        bytes memory escalation = _data(accountB, Scopes.OWNER, _buildK1Auth(bOpPk, hash));
+        vm.expectRevert(DelegateAuthenticator.InvalidNestedSignature.selector);
+        delegateAuthenticator.authenticate(hash, escalation);
+    }
+
+    /// @notice Delegate actorIds never collide with right-aligned k1 actorIds.
+    function test_delegateActorId_neverCollidesWithK1(address delegate, uint8 mask) public view {
+        vm.assume(mask != 0);
+        bytes32 id = delegateAuthenticator.delegateActorId(delegate, mask);
+        assertEq(uint8(uint256(id) >> 248), mask);
+        assertTrue(id != ActorId.fromAddress(delegate));
+    }
+
+    /// @notice Composition: Delegate -> Threshold works cleanly (1-hop delegation to a multisig treasury B).
+    function test_authenticate_delegateToThresholdComposition(bytes32 hash) public {
+        uint256 pk1 = 0x1111;
+        uint256 pk2 = 0x2222;
+        address s1 = vm.addr(pk1);
+        address s2 = vm.addr(pk2);
+        bytes32 id1 = ActorId.fromAddress(s1);
+        bytes32 id2 = ActorId.fromAddress(s2);
+
+        ThresholdAuthenticator.Owner[] memory owners = new ThresholdAuthenticator.Owner[](2);
+        if (id1 < id2) {
+            owners[0] = ThresholdAuthenticator.Owner({actorId: id1, authenticator: k1Authenticator, weight: 1});
+            owners[1] = ThresholdAuthenticator.Owner({actorId: id2, authenticator: k1Authenticator, weight: 1});
+        } else {
+            owners[0] = ThresholdAuthenticator.Owner({actorId: id2, authenticator: k1Authenticator, weight: 1});
+            owners[1] = ThresholdAuthenticator.Owner({actorId: id1, authenticator: k1Authenticator, weight: 1});
+            (pk1, pk2) = (pk2, pk1);
+        }
+
+        ThresholdAuthenticator.Config memory cfg =
+            ThresholdAuthenticator.Config({salt: bytes32(0), version: 0, threshold: 2, owners: owners});
+        bytes32 cfgId = thresholdAuthenticator.computeConfigHash(cfg);
+
+        // Account B has the 2-of-2 ThresholdAuthenticator as OWNER.
+        Keystore.InitialActor[] memory bActors = new Keystore.InitialActor[](1);
+        bActors[0] = Keystore.InitialActor({
+            actorId: cfgId, authenticator: address(thresholdAuthenticator), expiry: 0, scope: Scopes.OWNER
+        });
+        address accountB = factory.createAccount(bytes32("treasuryB"), defaultAccountImplementation, bActors);
+
+        // Build Threshold proof over `hash` for accountB.
+        bytes32 approvalDigest = thresholdAuthenticator.approvalDigest(hash, cfgId);
+        ThresholdAuthenticator.Approval[] memory approvals = new ThresholdAuthenticator.Approval[](2);
+        approvals[0] = ThresholdAuthenticator.Approval({ownerIndex: 0, signature: _signDigest(pk1, approvalDigest)});
+        approvals[1] = ThresholdAuthenticator.Approval({ownerIndex: 1, signature: _signDigest(pk2, approvalDigest)});
+        bytes memory thresholdAuth = abi.encodePacked(address(thresholdAuthenticator), abi.encode(cfg, approvals));
+
+        // DelegateAuthenticator resolves accountB's OWNER class via its Threshold owner.
+        bytes memory data = _data(accountB, Scopes.OWNER, thresholdAuth);
+        assertEq(
+            delegateAuthenticator.authenticate(hash, data),
+            delegateAuthenticator.delegateActorId(accountB, Scopes.OWNER)
         );
     }
 }

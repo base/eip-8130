@@ -4,48 +4,54 @@ pragma solidity ^0.8.30;
 import {Test} from "forge-std/Test.sol";
 import {Scopes} from "../../../src/libraries/Scopes.sol";
 
-/// @notice Unit tests for the Scopes.isOperator predicate — the single shared definition of ERC-1271 signing and
-///         execution authority (admin, or an OPERATOR actor) consumed by DefaultAccount.
+/// @notice Unit tests for the fail-closed `uint8` Scopes capability bitmask
+///         (CONFIG 0x01, OPERATOR 0x02, PAYER 0x04; OWNER = 0x07; bits 3–7 reserved).
 contract ScopesTest is Test {
-    /// @notice Admin (scope == 0) is operational.
-    function test_isOperator_true_admin() public pure {
-        assertTrue(Scopes.isOperator(0));
+    function test_bitLayout() public pure {
+        assertEq(Scopes.CONFIG, uint8(0x01));
+        assertEq(Scopes.OPERATOR, uint8(0x02));
+        assertEq(Scopes.PAYER, uint8(0x04));
+        assertEq(Scopes.OWNER, uint8(0x07));
     }
 
-    /// @notice An OPERATOR actor is operational, including when combined with other capability bits.
-    function test_isOperator_true_operator() public pure {
+    /// @notice Fail-closed: scope == 0 grants nothing.
+    function test_zeroScope_grantsNothing() public pure {
+        assertFalse(Scopes.isConfig(0));
+        assertFalse(Scopes.isOperator(0));
+        assertFalse(Scopes.isPayer(0));
+    }
+
+    function test_owner_grantsEveryKeyCapability() public pure {
+        assertTrue(Scopes.isConfig(Scopes.OWNER));
+        assertTrue(Scopes.isOperator(Scopes.OWNER));
+        assertTrue(Scopes.isPayer(Scopes.OWNER));
+    }
+
+    /// @notice No capability implies another.
+    function test_capabilities_areIndependent() public pure {
+        assertTrue(Scopes.isConfig(Scopes.CONFIG));
+        assertFalse(Scopes.isOperator(Scopes.CONFIG));
+        assertFalse(Scopes.isPayer(Scopes.CONFIG));
+
+        assertFalse(Scopes.isConfig(Scopes.OPERATOR));
         assertTrue(Scopes.isOperator(Scopes.OPERATOR));
-        assertTrue(Scopes.isOperator(Scopes.OPERATOR | Scopes.SELF_PAYER));
-        assertTrue(Scopes.isOperator(Scopes.OPERATOR | Scopes.NONCE | Scopes.SPONSOR_PAYER));
-        // OPERATOR is more permissive than POLICY; the bits do not combine to suppress OPERATOR.
-        assertTrue(Scopes.isOperator(Scopes.OPERATOR | Scopes.POLICY));
+        assertFalse(Scopes.isPayer(Scopes.OPERATOR));
+
+        assertFalse(Scopes.isConfig(Scopes.PAYER));
+        assertFalse(Scopes.isOperator(Scopes.PAYER));
+        assertTrue(Scopes.isPayer(Scopes.PAYER));
     }
 
-    /// @notice A POLICY-only scope is NOT operational.
-    function test_isOperator_false_policyOnly() public pure {
-        assertFalse(Scopes.isOperator(Scopes.POLICY));
-        assertFalse(Scopes.isOperator(Scopes.POLICY | Scopes.SELF_PAYER));
+    function test_reservedBitsAlone_grantNothing(uint8 reservedOnly) public pure {
+        uint8 scope = reservedOnly & ~Scopes.OWNER;
+        assertFalse(Scopes.isConfig(scope));
+        assertFalse(Scopes.isOperator(scope));
+        assertFalse(Scopes.isPayer(scope));
     }
 
-    /// @notice A non-OPERATOR capability-only scope (no admin, no OPERATOR) is NOT operational.
-    function test_isOperator_false_nonOperatorCapabilities() public pure {
-        assertFalse(Scopes.isOperator(Scopes.SELF_PAYER));
-        assertFalse(Scopes.isOperator(Scopes.SPONSOR_PAYER));
-        assertFalse(Scopes.isOperator(Scopes.NONCE));
-    }
-
-    /// @notice Fuzz: isOperator exactly equals `scope == 0 || OPERATOR set` across the space.
-    function test_isOperator_matchesPredicate(uint16 scope) public pure {
-        bool expected = scope == 0 || (scope & Scopes.OPERATOR != 0);
-        assertEq(Scopes.isOperator(scope), expected);
-    }
-
-    /// @notice Core grants occupy bits 0–2 so POLICY/NONCE can be omitted without renumbering.
-    function test_bitLayout_coreThenOptional() public pure {
-        assertEq(Scopes.OPERATOR, uint16(0x0001));
-        assertEq(Scopes.SELF_PAYER, uint16(0x0002));
-        assertEq(Scopes.SPONSOR_PAYER, uint16(0x0004));
-        assertEq(Scopes.POLICY, uint16(0x0008));
-        assertEq(Scopes.NONCE, uint16(0x0010));
+    function test_predicates_matchBitwiseDefinitions(uint8 scope) public pure {
+        assertEq(Scopes.isConfig(scope), (scope & Scopes.CONFIG) != 0);
+        assertEq(Scopes.isOperator(scope), (scope & Scopes.OPERATOR) != 0);
+        assertEq(Scopes.isPayer(scope), (scope & Scopes.PAYER) != 0);
     }
 }
