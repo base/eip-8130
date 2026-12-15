@@ -26,7 +26,7 @@ contract DeployedCaller {
 
 /// @notice Unit tests for constructor-only {Keystore.initializeAccount}.
 contract InitializeAccountTest is KeystoreTest {
-    function _oneAdmin(address signer) internal view returns (Keystore.InitialActor[] memory actors) {
+    function _oneOwner(address signer) internal view returns (Keystore.InitialActor[] memory actors) {
         actors = new Keystore.InitialActor[](1);
         actors[0] = Keystore.InitialActor({
             actorId: bytes32(uint256(uint160(signer))), authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER
@@ -41,7 +41,7 @@ contract InitializeAccountTest is KeystoreTest {
         DeployedCaller caller = new DeployedCaller();
 
         vm.expectRevert(Keystore.AlreadyDeployed.selector);
-        caller.callInitialize(keystore, _oneAdmin(signer));
+        caller.callInitialize(keystore, _oneOwner(signer));
     }
 
     /// @notice A bare EOA (`msg.sender == tx.origin`) cannot call initializeAccount (blocks phishing & operator escalation).
@@ -51,7 +51,7 @@ contract InitializeAccountTest is KeystoreTest {
 
         vm.prank(eoa, eoa);
         vm.expectRevert(Keystore.OnlyConstructor.selector);
-        keystore.initializeAccount(_oneAdmin(attacker));
+        keystore.initializeAccount(_oneOwner(attacker));
     }
 
     /// @notice Calling initializeAccount twice inside the same constructor reverts AlreadyInitialized.
@@ -59,7 +59,7 @@ contract InitializeAccountTest is KeystoreTest {
         address signer = vm.addr(_boundK1Pk(pkSeed));
 
         vm.expectRevert(Keystore.AlreadyInitialized.selector);
-        new ReinitializingConstructor(keystore, _oneAdmin(signer));
+        new ReinitializingConstructor(keystore, _oneOwner(signer));
     }
 
     /// @notice An address already initialized via signed changes before deployment cannot be re-initialized in a constructor.
@@ -74,7 +74,7 @@ contract InitializeAccountTest is KeystoreTest {
         // Even if called from a codeless non-origin prank, AlreadyInitialized fires.
         vm.prank(pre, address(0x1234));
         vm.expectRevert(Keystore.AlreadyInitialized.selector);
-        keystore.initializeAccount(_oneAdmin(pre));
+        keystore.initializeAccount(_oneOwner(pre));
     }
 
     function test_initializeAccount_revert_noInitialActors() public {
@@ -163,14 +163,14 @@ contract InitializeAccountTest is KeystoreTest {
         assertEq(vm.load(address(keystore), _actorSlot(dead, address(account))), bytes32(0));
     }
 
-    /// @notice Constructor initialization writes actors, sets INITIALIZED | DEFAULT_EOA_REVOKED, leaves sequences at 0,
+    /// @notice Constructor initialization writes actors, sets FLAG_INITIALIZED, leaves sequences at 0,
     ///         and emits AccountInitialized.
     function test_initializeAccount_success_setsActorsFlagsAndZeroSequences(uint256 pkSeed) public {
         uint256 pk = _boundK1Pk(pkSeed);
         address signer = vm.addr(pk);
         bytes32 actorId = bytes32(uint256(uint160(signer)));
 
-        ConstructorInitializer account = new ConstructorInitializer(keystore, _oneAdmin(signer));
+        ConstructorInitializer account = new ConstructorInitializer(keystore, _oneOwner(signer));
 
         Keystore.AccountState memory state = keystore.getAccountState(address(account));
         assertEq(state.localSequence, 0);

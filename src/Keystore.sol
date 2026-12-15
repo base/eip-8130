@@ -53,7 +53,7 @@ contract Keystore {
         Multichain
     }
 
-    /// @notice An ordered, atomic batch of actor updates with its replay binding and admin signature.
+    /// @notice An ordered, atomic batch of actor updates with its replay binding and CONFIG signature.
     struct SignedAccountChanges {
         AccountChangeChannel channel;
         uint64 sequence;
@@ -337,7 +337,7 @@ contract Keystore {
     ///      without writing dead storage.
     ///
     /// @param account The account whose actor configuration is updated.
-    /// @param batch The signed batch (channel, sequence, flat ActorUpdate[], admin signature).
+    /// @param batch The signed batch (channel, sequence, flat ActorUpdate[], CONFIG signature).
     function applySignedAccountChanges(address account, SignedAccountChanges calldata batch)
         external
         nonZeroAccount(account)

@@ -172,7 +172,7 @@ contract ImportAccountTest is KeystoreTest {
         );
     }
 
-    function _singleAdmin(address signer) internal view returns (Keystore.InitialActor[] memory actors) {
+    function _singleOwner(address signer) internal view returns (Keystore.InitialActor[] memory actors) {
         actors = new Keystore.InitialActor[](1);
         actors[0] = Keystore.InitialActor({
             actorId: bytes32(uint256(uint160(signer))), authenticator: k1Authenticator, expiry: 0, scope: Scopes.OWNER
@@ -217,7 +217,7 @@ contract ImportAccountTest is KeystoreTest {
 
     function test_importAccount_revert_reimport(uint256 ownerSeed) public {
         address owner = vm.addr(_boundK1Pk(ownerSeed));
-        ImportableWallet wallet = new ImportableWallet(keystore, owner, _singleAdmin(owner));
+        ImportableWallet wallet = new ImportableWallet(keystore, owner, _singleOwner(owner));
 
         vm.prank(owner);
         wallet.importToKeystore();
@@ -290,20 +290,20 @@ contract ImportAccountTest is KeystoreTest {
     }
 
     function test_importAccount_revert_revertingConfirm(uint256 ownerSeed) public {
-        RevertingConfirmWallet wallet = new RevertingConfirmWallet(_singleAdmin(vm.addr(_boundK1Pk(ownerSeed))));
+        RevertingConfirmWallet wallet = new RevertingConfirmWallet(_singleOwner(vm.addr(_boundK1Pk(ownerSeed))));
         vm.expectRevert(Keystore.ImportNotConfirmed.selector);
         _importAs(address(wallet));
     }
 
     function test_importAccount_revert_digestMismatch(uint256 ownerSeed) public {
-        MismatchDigestWallet wallet = new MismatchDigestWallet(_singleAdmin(vm.addr(_boundK1Pk(ownerSeed))));
+        MismatchDigestWallet wallet = new MismatchDigestWallet(_singleOwner(vm.addr(_boundK1Pk(ownerSeed))));
         vm.expectRevert(Keystore.ImportNotConfirmed.selector);
         _importAs(address(wallet));
     }
 
     function test_importAccount_revert_noTransientHandshake(uint256 ownerSeed) public {
         address owner = vm.addr(_boundK1Pk(ownerSeed));
-        ImportableWallet wallet = new ImportableWallet(keystore, owner, _singleAdmin(owner));
+        ImportableWallet wallet = new ImportableWallet(keystore, owner, _singleOwner(owner));
         vm.expectRevert(Keystore.ImportNotConfirmed.selector);
         _importAs(address(wallet));
     }
@@ -313,14 +313,14 @@ contract ImportAccountTest is KeystoreTest {
     function test_computeImportDigest_matchesIndependentHash(uint256 ownerSeed) public view {
         uint256 ownerPk = _boundK1Pk(ownerSeed);
         address account = address(uint160(uint256(keccak256(abi.encode(ownerPk)))));
-        Keystore.InitialActor[] memory actors = _singleAdmin(vm.addr(ownerPk));
+        Keystore.InitialActor[] memory actors = _singleOwner(vm.addr(ownerPk));
 
         assertEq(keystore.computeImportDigest(account, actors), _computeImportDigest(account, actors));
     }
 
     function test_importAccount_success_transientSetsFlagsAndZeroSequences(uint256 ownerSeed) public {
         address owner = vm.addr(_boundK1Pk(ownerSeed));
-        ImportableWallet wallet = new ImportableWallet(keystore, owner, _singleAdmin(owner));
+        ImportableWallet wallet = new ImportableWallet(keystore, owner, _singleOwner(owner));
 
         vm.expectEmit(true, false, false, true, address(keystore));
         emit Keystore.AccountImported(address(wallet));
@@ -337,7 +337,7 @@ contract ImportAccountTest is KeystoreTest {
 
     function test_importAccount_success_stateless(uint256 ownerSeed) public {
         address owner = vm.addr(_boundK1Pk(ownerSeed));
-        StatelessImportWallet wallet = new StatelessImportWallet(keystore, _singleAdmin(owner));
+        StatelessImportWallet wallet = new StatelessImportWallet(keystore, _singleOwner(owner));
         wallet.importToKeystore();
 
         assertTrue(_isActor(address(wallet), bytes32(uint256(uint160(owner)))));

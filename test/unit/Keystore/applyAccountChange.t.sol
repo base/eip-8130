@@ -87,7 +87,7 @@ contract AccountChangeChannelTest is KeystoreTest {
     }
 
     /// @notice Only CONFIG signers may apply account changes; OPERATOR and PAYER revert UnauthorizedAccountChange.
-    function test_nonAdminSigner_revertsUnauthorizedAccountChange(
+    function test_nonConfigSigner_revertsUnauthorizedAccountChange(
         uint256 ownerSeed,
         uint256 opSeed,
         uint256 sponsorSeed
@@ -146,8 +146,8 @@ contract AccountChangeChannelTest is KeystoreTest {
         assertEq(_multichainSeq(account), 3);
     }
 
-    /// @notice Atomic key rotation in a single batch: authorize new admin + revoke old admin.
-    function test_atomicAdminRotationInSingleBatch(uint256 oldSeed, uint256 newSeed) public {
+    /// @notice Atomic key rotation in a single batch: authorize the new CONFIG actor and revoke the old one.
+    function test_atomicConfigRotationInSingleBatch(uint256 oldSeed, uint256 newSeed) public {
         uint256 oldPk = _boundK1Pk(oldSeed);
         uint256 newPk = _boundK1Pk(newSeed);
         vm.assume(vm.addr(oldPk) != vm.addr(newPk));
@@ -164,7 +164,7 @@ contract AccountChangeChannelTest is KeystoreTest {
         assertFalse(_isActor(account, oldId));
         assertTrue(_isActor(account, newId));
 
-        // New admin can now authorize further actors; old admin cannot.
+        // The new CONFIG actor can now authorize further actors.
         _applyLocal(newPk, account, _one(_authorizeUpdate(ACTOR_A, k1Authenticator, Scopes.PAYER, 0)));
         assertTrue(_isActor(account, ACTOR_A));
     }
